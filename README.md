@@ -23,3 +23,12 @@ Sau đó chỉnh sửa `/etc/netmon/config.json` theo môi trường của bạn
 Nếu dùng USB Wi-Fi Realtek (`rtl8821au` / `rtw88`) trong VMware:
 - `wifi-usb/70-tplink-wifi-nopm.rules` → `/etc/udev/rules.d/`
 - `wifi-usb/{8821au,rtw88,regdom-vn}.conf` và `rtw88-manual.conf` → `/etc/modprobe.d/`
+
+### Lưu ý biên dịch driver `morrownr/8821au-20210708` trên kernel 7.0 (Ubuntu 26.04)
+
+Nếu biên dịch `morrownr/8821au-20210708` bị lỗi ở hàm `cfg80211_rtw_remain_on_channel`, sửa 1 dòng trong `os_dep/linux/ioctl_cfg80211.c`:
+
+```diff
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0))
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0))
+```
