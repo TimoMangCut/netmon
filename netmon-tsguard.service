@@ -1,0 +1,12 @@
+[Unit]
+Description=netmon - chan goi Tailscale di qua card noi bo (ens37 -> Windows/ZTNA)
+Before=tailscaled.service
+ConditionPathExists=/etc/netmon/tsguard.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/netmon/tsguard.nft
+
+[Install]
+WantedBy=multi-user.target

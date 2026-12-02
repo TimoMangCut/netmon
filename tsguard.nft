@@ -1,0 +1,8 @@
+table inet netmon_tsguard
+delete table inet netmon_tsguard
+table inet netmon_tsguard {
+	chain out {
+		type filter hook output priority filter; policy accept;
+		meta mark & 0xff0000 == 0x80000 oifname { "ens37" } counter reject
+	}
+}

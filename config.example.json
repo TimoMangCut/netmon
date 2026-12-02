@@ -1,0 +1,138 @@
+{
+  "interval": 15,
+  "listen": "127.0.0.1",
+  "port": 666,
+  "autofix": false,
+  "targets": [
+    "1.1.1.1",
+    "8.8.8.8"
+  ],
+  "dns_test": "google.com",
+  "regdom": "VN",
+  "metrics": [
+    50,
+    100,
+    500
+  ],
+  "penalty": 1000,
+  "priority": [
+    "wifi",
+    "iphone",
+    "ens37"
+  ],
+  "links": {
+    "iphone": {
+      "label": "iPhone 4G",
+      "match": "enx*",
+      "usb": "05ac:12a8",
+      "connections": [
+        "Wired connection 1"
+      ],
+      "dns": [
+        "1.1.1.1",
+        "8.8.8.8"
+      ],
+      "ignore_auto_dns": true
+    },
+    "wifi": {
+      "label": "Wi-Fi USB",
+      "match": "wlx*",
+      "usb": "2357:011e",
+      "driver": "rtl8821au",
+      "connection_type": "802-11-wireless",
+      "mac": "",
+      "grace": 60,
+      "manage_driver": true,
+      "cards": [
+        {
+          "name": "RTL8812BU",
+          "usb": "0bda:b812",
+          "driver": "rtw88_8822bu",
+          "mac": ""
+        },
+        {
+          "name": "TP-Link RTL8811AU",
+          "usb": "2357:011e",
+          "driver": "8821au",
+          "mac": ""
+        }
+      ]
+    },
+    "ens37": {
+      "label": "Bridged ens37",
+      "match": "ens37",
+      "connections": [
+        "Wired connection 2"
+      ]
+    }
+  },
+  "ssh": {
+    "dev": "ens33",
+    "ip": "192.168.187.128",
+    "gateway": "192.168.187.1"
+  },
+  "isolation": {
+    "enabled": true,
+    "external": [
+      "iphone",
+      "wifi"
+    ],
+    "internal": [
+      "ens37"
+    ],
+    "fallback_internal": true,
+    "tailscale_external_only": false,
+    "ts_guard": "nft",
+    "table": 100,
+    "rule_pref": 5200,
+    "ts_mark": "0x80000/0xff0000"
+  },
+  "locations": {
+    "auto": true,
+    "default": "office",
+    "home": {
+      "label": "Nhà",
+      "priority": [
+        "wifi",
+        "iphone",
+        "ens37"
+      ],
+      "ssids": [
+        "YourHomeWiFi_5G",
+        "YourHomeWiFi"
+      ],
+      "gw_macs": []
+    },
+    "office": {
+      "label": "Mạng ngoài",
+      "priority": [
+        "wifi",
+        "iphone",
+        "ens37"
+      ]
+    }
+  },
+  "location_override": null,
+  "tailscale_routes": {
+    "enabled": true,
+    "only": [],
+    "mtu": 1200,
+    "rule_pref": 5260,
+    "probe_other": "100.100.100.100"
+  },
+  "ipv6_guard": {
+    "enabled": true,
+    "links": [
+      "iphone",
+      "wifi"
+    ],
+    "targets": [
+      "2001:4860:4860::8888",
+      "2606:4700:4700::1111"
+    ],
+    "fail_ticks": 2,
+    "reconnect": true,
+    "max_reconnects": 2,
+    "cooldown": 600
+  }
+}

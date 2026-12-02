@@ -1,0 +1,12 @@
+[Unit]
+Description=netmon - giam sat va tu sua duong truyen
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/netmon/netmon.py serve
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
