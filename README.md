@@ -11,12 +11,30 @@ sudo sh install.sh
 Sau đó chỉnh sửa `/etc/netmon/config.json` theo môi trường của bạn:
 - `locations.home.ssids` & `gw_macs`: tên Wi-Fi / MAC gateway nhà (nếu muốn tự chuyển profile theo vị trí).
 - `links.wifi.cards[].mac`: MAC card Wi-Fi USB (có thể để trống nếu nhận diện theo USB VID:PID).
+- `isolation.host_off`: tắt hẳn card nội bộ (INT3) từ lúc mở máy, xem mục dưới.
 - `tailscale_routes.only`: danh sách IP/CIDR Tailscale được phép đi qua `tailscale0` (ví dụ `["100.x.y.z/32"]`).
 
 ## Giao diện & CLI
 
 - Web UI: `http://127.0.0.1:666`
 - CLI nhanh: `netmon status`, `netmon check`, `netmon priority iphone,wifi,ens37`, hoặc `python3 show_status.py`.
+
+## INT3: tắt mạng qua Host
+
+> **Mặc định BẬT.** Cài xong, netmon tắt mọi card trong `isolation.internal`. Nếu bạn đang SSH qua card đó thì sẽ mất kết nối. Muốn giữ card, đặt `"host_off": false` trong `/etc/netmon/config.json` **trước khi** khởi động netmon.
+
+- Card bị tắt ngay khi mở máy và giữ tắt, kể cả khi "Tự sửa" đang tắt.
+- Chỉ iPhone / USB Wi-Fi được ra mạng. Mất cả hai thì máy mất mạng, INT3 không làm dự phòng.
+- Netmon đặt `connection.autoconnect no` cho profile của card. Trước khi gỡ netmon, bấm nút **INT3** trên web (hoặc `netmon action toggle_host_off`) để trả lại.
+
+## Chuyển Tailscale ↔ NordVPN
+
+Kill Switch của NordVPN chặn gói tin của Tailscale nên mỗi lúc chỉ dùng một bên. Chuyển bằng thẻ VPN trên web hoặc CLI (CLI không hỏi xác nhận):
+
+- `netmon action vpn_tailscale`: tắt tự kết nối, ngắt NordVPN, tắt Kill Switch rồi bật Tailscale. Máy ra Internet bằng IP thật.
+- `netmon action vpn_nordvpn`: ngắt Tailscale, kết nối NordVPN rồi bật Kill Switch và tự kết nối.
+
+Chuyển không thành công thì netmon cố trả lại trạng thái trước đó. Không có iPhone / USB Wi-Fi thì không chuyển.
 
 ## Rule USB Wi-Fi (tùy chọn trong `wifi-usb/`)
 

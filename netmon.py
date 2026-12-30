@@ -7,6 +7,8 @@ Chay:  netmon serve            (daemon + web http://127.0.0.1:666, can root)
        netmon status           (hoi daemon dang chay)
        netmon priority iphone,wifi,ens37
        netmon action fix_wifi
+       netmon action toggle_host_off   (tu tat INT3 / cho bat lai)
+       netmon action vpn_tailscale | vpn_nordvpn   (chuyen qua lai, hai ben khong chay cung luc)
 Chi dung thu vien chuan cua Python 3.
 """
 import fnmatch
@@ -28,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 CONFIG_PATH = os.environ.get("NETMON_CONFIG", "/etc/netmon/config.json")
 TSGUARD_TABLE = "netmon_tsguard"
 TSGUARD_FILE = "/etc/netmon/tsguard.nft"  # cung duoc netmon-tsguard.service nap luc boot (truoc tailscaled)
+VPN_PAUSED_FILE = "/etc/netmon/vpn_paused.json"  # luu VPN bi netmon tu ngat de tu ket noi lai khi co Wi-Fi/iPhone
 
 DEFAULT_CONFIG = {
     "interval": 15,
@@ -57,6 +60,7 @@ DEFAULT_CONFIG = {
         "enabled": True,
         "external": ["iphone", "wifi"],
         "internal": ["ens37"],
+        "host_off": True,                 # tat han card noi bo (INT3, mang qua Host) tu luc mo may; khong lam du phong
         "fallback_internal": True,        # khong co duong ngoai -> luu luong thuong duoc di ens37
         "tailscale_external_only": True,  # Tailscale KHONG bao gio di ens37 (bi chan khi khong co duong ngoai)
         "ts_guard": "nft",                # "nft": luat tuong lua co dinh (ben); "table": bang route rieng (cu)
@@ -284,8 +288,50 @@ def ip4_all():
     return res
 
 
+# -- NordVPN: Kill Switch chan moi goi khong mang dau rieng cua NordVPN, ke ca ping kiem tra cua netmon
+NORD_MARK = "57841"  # 0xe1f1, xem 'nordvpn settings' -> Firewall Mark
+NORD_CONNS = ("nordlynx", "nordtun")
+_nord_fw = {"t": -99.0, "on": False}
+
+
+def nord_fw_active():
+    """True khi tuong lua NordVPN (Kill Switch hoac dang ket noi) co mat trong kernel."""
+    now = time.monotonic()
+    if now - _nord_fw["t"] > 5:
+        rc, _ = run(["nft", "list", "table", "inet", "nordvpn"], 5)
+        _nord_fw.update(t=now, on=(rc == 0))
+    return _nord_fw["on"]
+
+
+def nord_cli(*args, timeout=8):
+    return run(["env", "HOME=/root", "nordvpn", *args], timeout)
+
+
+def nord_connected():
+    rc, out = nord_cli("status")
+    return rc == 0 and bool(re.search(r"Status:\s*Connected", out))
+
+
+def nord_info():
+    """Trang thai that cua NordVPN. ok=False: khong doc duoc (chua cai / nordvpnd khong chay)."""
+    res = {"ok": False, "connected": False, "killswitch": False, "autoconnect": False, "where": ""}
+    rc, out = nord_cli("settings")
+    ks = re.search(r"Kill Switch:\s*(enabled|disabled)", out)
+    ac = re.search(r"Auto-connect:\s*(enabled|disabled)", out)
+    rc2, st = nord_cli("status")
+    conn = re.search(r"Status:\s*(\w+)", st)
+    if rc != 0 or rc2 != 0 or not (ks and ac and conn):
+        return res
+    place = [m.group(1).strip() for m in (re.search(rf"^{k}:\s*(.+)$", st, re.M) for k in ("City", "Country")) if m]
+    res.update(ok=True, connected=conn.group(1) == "Connected", killswitch=ks.group(1) == "enabled",
+               autoconnect=ac.group(1) == "enabled", where=", ".join(place))
+    return res
+
+
 def ping(dev, target):
-    rc, out = run(["ping", "-n", "-q", "-c", "1", "-W", "2", "-I", dev, target], 5)
+    # do dung duong vat ly (Wi-Fi/iPhone), khong bi Kill Switch lam sai ket qua
+    mark = ["-m", NORD_MARK] if nord_fw_active() else []
+    rc, out = run(["ping", "-n", "-q", "-c", "1", "-W", "2", *mark, "-I", dev, target], 5)
     m = re.search(r"= [\d.]+/([\d.]+)/", out)
     return rc == 0, (float(m.group(1)) if m else None)
 
@@ -344,15 +390,27 @@ def iw_txpower(dev):
 
 
 def dstate_procs():
-    res = []
+    res = {}
     for d in glob.glob("/proc/[0-9]*/stat"):
         try:
             s = read(d)
         except OSError:
             continue
         r = s.rfind(")")
-        if s[r + 2:r + 3] == "D":
-            res.append(s[s.find("(") + 1:r])
+        if r == -1 or s[r + 2:r + 3] != "D":
+            continue
+        pid = d.split("/")[2]
+        comm = s[s.find("(") + 1:r]
+        vcs = nvcs = None
+        try:
+            for line in read(f"/proc/{pid}/status").splitlines():
+                if line.startswith("voluntary_ctxt_switches:"):
+                    vcs = line.split(":", 1)[1].strip()
+                elif line.startswith("nonvoluntary_ctxt_switches:"):
+                    nvcs = line.split(":", 1)[1].strip()
+        except OSError:
+            continue
+        res[pid] = (comm, vcs, nvcs)
     return res
 
 
@@ -378,15 +436,30 @@ class Monitor:
         self.iphone_fix = {"first_seen": None, "attempts": 0, "last": 0.0}
         self.iphone_noip_since = None
         self.dstate_since = None
+        self.dstate_track = {}
         self.clock_delta = time.time() - time.monotonic()
         self.resumed_at = None
         self.public = {"ip": None, "dev": None, "t": 0.0}
         self.cache = {}
         self.hist = {k: deque(maxlen=40) for k in cfg["links"]}
         self.iso_last = {}      # dev -> thoi diem thao tac cach ly/khoi phuc gan nhat
+        self.iso_last_mode = {} # dev -> "iso" | "fb" de dao chieu ngay khong bi cho cooldown 30s
         self.dns_last = {}      # dev -> thoi diem ap DNS nhanh gan nhat
         self.ts_sig = {}        # chu ky bang route Tailscale da dong bo
         self.loc = {"current": None, "detected": None, "candidate": None, "count": 0, "why": ""}
+        self.allow_internal_vpn = False  # chi luu trong RAM -> tu reset ve TAT moi khi reboot VM
+        self.vpn_want_resume = False
+        self.vpn_last_up = 0.0
+        self.vpn_lock = threading.Lock()  # chuyen VPN (nut bam) va tu ngat/tu noi lai (vong kiem tra) khong chen nhau
+        self.vpn_switching = False
+        self.host_lock = threading.Lock()
+        self.host_err = 0.0     # lan bao loi tat INT3 gan nhat
+        self.nord = {"ok": False}
+        self.vpn_paused = self._load_vpn_paused()
+        self.vpn_state = {"tailscale": "unknown", "auto_paused": bool(self.vpn_paused.get("tailscale")),
+                          "allow_wired": False, "paused_vpns": []}
+        self.in_tick = False
+        self.last_tick_end = 0.0
 
     # -- small utils
     def autofix(self):
@@ -547,22 +620,458 @@ class Monitor:
                       + ("" if rc2 == 0 else f" — lỗi: {out2.strip()[:100]}"),
                       "info" if rc2 == 0 else "warn")
 
+    # -- quan ly trang thai tu ngat / tu ket noi lai Tailscale & VPN
+    def _load_vpn_paused(self):
+        base = {"tailscale": False, "nordvpn": False, "nm_vpns": [], "systemd_vpns": []}
+        try:
+            with open(VPN_PAUSED_FILE) as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                base["tailscale"] = bool(data.get("tailscale"))
+                nm = list(data.get("nm_vpns") or [])
+                # ban cu ghi 'nordlynx' vao nm_vpns -> chuyen sang co rieng (nmcli khong bat lai duoc NordVPN)
+                base["nordvpn"] = bool(data.get("nordvpn")) or any(n in NORD_CONNS for n in nm)
+                base["nm_vpns"] = [n for n in nm if n not in NORD_CONNS]
+                base["systemd_vpns"] = list(data.get("systemd_vpns") or [])
+        except OSError:
+            pass
+        except Exception:
+            pass
+        return base
+
+    def _save_vpn_paused(self):
+        if not self.fixes:
+            return
+        try:
+            os.makedirs(os.path.dirname(VPN_PAUSED_FILE), exist_ok=True)
+            tmp = VPN_PAUSED_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.vpn_paused, f, indent=2, ensure_ascii=False)
+            os.replace(tmp, VPN_PAUSED_FILE)
+        except OSError as e:
+            event(f"[VPN] Không lưu được {VPN_PAUSED_FILE}: {e}", "warn")
+
+    def _ts_backend_state(self):
+        rc, out = run(["tailscale", "status", "--json"], 5)
+        if not out.strip():
+            return None
+        try:
+            return json.loads(out).get("BackendState")
+        except Exception:
+            return None
+
+    def _active_nm_vpns(self):
+        rc, out = run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"], 6)
+        if rc != 0:
+            return []
+        vpns = []
+        for line in out.splitlines():
+            parts = line.rsplit(":", 1)
+            if len(parts) == 2 and parts[1] in ("vpn", "wireguard") and parts[0] not in NORD_CONNS:
+                vpns.append(parts[0])
+        return vpns
+
+    def _active_systemd_vpns(self):
+        rc, out = run(["systemctl", "list-units", "--type=service", "--state=active",
+                       "--no-legend", "--no-pager", "openvpn*@*.service"], 6)
+        if rc != 0:
+            return []
+        units = []
+        for line in out.splitlines():
+            u = line.split()[0] if line.strip() else ""
+            if u.endswith(".service"):
+                units.append(u)
+        return units
+
+    def _paused_any(self):
+        return any(self.vpn_paused.get(k) for k in ("tailscale", "nordvpn", "nm_vpns", "systemd_vpns"))
+
+    def _paused_names(self):
+        return ((["NordVPN"] if self.vpn_paused.get("nordvpn") else [])
+                + list(self.vpn_paused.get("nm_vpns", [])) + list(self.vpn_paused.get("systemd_vpns", [])))
+
+    def heal_nord(self):
+        """NordVPN bao Connected nhung card nordlynx mat IP -> ket noi lai (toi da 1 lan/phut)."""
+        if not self.autofix() or not os.path.isdir("/sys/class/net/nordlynx"):
+            self.nord_bad = 0
+            return
+        if ip4("nordlynx") or not nord_connected():
+            self.nord_bad = 0
+            return
+        self.nord_bad = getattr(self, "nord_bad", 0) + 1
+        now = time.monotonic()
+        if self.nord_bad < 2 or now - getattr(self, "nord_last_heal", -999.0) < 60:
+            return
+        self.nord_last_heal = now
+        nord_cli("disconnect", timeout=20)
+        rc, out = nord_cli("connect", timeout=45)
+        event("[VPN] NordVPN báo Connected nhưng card nordlynx mất IP → kết nối lại"
+              + ("" if rc == 0 else f" — lỗi: {out.strip()[-120:]}"), "warn")
+
+    def pause_vpns(self, reason):
+        ts_st = self._ts_backend_state()
+        changed = False
+        if self.fixes and ts_st in ("Running", "Starting"):
+            rc, out = run(["tailscale", "down"], 12)
+            if rc == 0:
+                self.vpn_paused["tailscale"] = True
+                changed = True
+                ts_st = "Stopped"
+                event(f"[VPN] {reason} → tự ngắt Tailscale (không đi qua enp1s0/ZTNA)", "warn")
+            else:
+                event(f"[VPN] Lỗi tự ngắt Tailscale: {out.strip()[:120]}", "warn")
+        if self.fixes and nord_connected():
+            # dung lenh cua NordVPN: 'nmcli down' lam nordvpnd tuong van con ket noi. Kill Switch giu nguyen.
+            rc, out = nord_cli("disconnect", timeout=20)
+            if rc == 0:
+                self.vpn_paused["nordvpn"] = True
+                changed = True
+                event(f"[VPN] {reason} → tự ngắt NordVPN (Kill Switch giữ nguyên)", "warn")
+            else:
+                event(f"[VPN] Lỗi tự ngắt NordVPN: {out.strip()[-120:]}", "warn")
+        if self.fixes:
+            for name in self._active_nm_vpns():
+                rc, out = run(["nmcli", "connection", "down", name], 12)
+                if rc == 0:
+                    if name not in self.vpn_paused["nm_vpns"]:
+                        self.vpn_paused["nm_vpns"].append(name)
+                    changed = True
+                    event(f"[VPN] {reason} → tự ngắt VPN '{name}'", "warn")
+            for unit in self._active_systemd_vpns():
+                rc, out = run(["systemctl", "stop", unit], 12)
+                if rc == 0:
+                    if unit not in self.vpn_paused["systemd_vpns"]:
+                        self.vpn_paused["systemd_vpns"].append(unit)
+                    changed = True
+                    event(f"[VPN] {reason} → tự dừng {unit}", "warn")
+        if changed:
+            self._save_vpn_paused()
+        self.vpn_want_resume = False
+        self.vpn_state = {
+            "tailscale": ts_st or "unavailable",
+            "auto_paused": self._paused_any(),
+            "allow_wired": bool(self.allow_internal_vpn),
+            "paused_vpns": self._paused_names(),
+        }
+        return changed
+
+    def resume_vpns(self, reason, force_ts=False):
+        ts_st = self._ts_backend_state()
+        now = time.monotonic()
+        changed = False
+        if force_ts and self.nord.get("ok") and (self.nord.get("connected") or self.nord.get("killswitch")):
+            force_ts = self.vpn_want_resume = False  # dang dung NordVPN -> khong ep bat Tailscale
+        need_ts = bool(self.vpn_paused.get("tailscale")) or force_ts
+        if self.fixes and self.vpn_paused.get("nordvpn"):
+            if nord_connected():
+                self.vpn_paused["nordvpn"] = False
+                changed = True
+            elif now - getattr(self, "nord_last_up", -999.0) > 30:
+                self.nord_last_up = now
+                rc, out = nord_cli("connect", timeout=45)
+                if rc == 0:
+                    self.vpn_paused["nordvpn"] = False
+                    changed = True
+                    event(f"[VPN] {reason} → tự kết nối lại NordVPN", "info")
+                else:
+                    event(f"[VPN] Chưa kết nối lại được NordVPN: {out.strip()[-120:]}", "warn")
+        # Tuong lua NordVPN chan goi Tailscale -> 'tailscale up' chi treo. Giu co, doi khi NordVPN tat han.
+        if need_ts and not force_ts and ts_st == "Stopped" and nord_fw_active():
+            need_ts = False
+            if not getattr(self, "ts_wait_nord", False):
+                self.ts_wait_nord = True
+                event("[VPN] NordVPN/Kill Switch đang bật → chưa tự bật lại Tailscale (hai bên chặn nhau)", "info")
+        elif not nord_fw_active():
+            self.ts_wait_nord = False
+        if self.fixes and need_ts and ts_st == "Stopped" and (now - self.vpn_last_up > 8 or force_ts):
+            self.vpn_last_up = now
+            rc, out = run(["tailscale", "up", "--accept-dns=false", "--timeout=12s"], 18)
+            if rc == 0:
+                self.vpn_paused["tailscale"] = False
+                self.vpn_want_resume = False
+                changed = True
+                ts_st = "Running"
+                event(f"[VPN] {reason} → tự kết nối lại Tailscale", "info")
+            else:
+                event(f"[VPN] Chưa kết nối lại được Tailscale: {out.strip()[:120]}", "warn")
+        elif ts_st == "Running" and self.vpn_paused.get("tailscale"):
+            self.vpn_paused["tailscale"] = False
+            self.vpn_want_resume = False
+            changed = True
+        elif force_ts and ts_st != "Stopped":
+            self.vpn_want_resume = False
+
+        if self.fixes and self.vpn_paused.get("nm_vpns"):
+            rem = []
+            for name in list(self.vpn_paused["nm_vpns"]):
+                rc, _ = run(["nmcli", "connection", "up", name], 20)
+                if rc == 0:
+                    changed = True
+                    event(f"[VPN] {reason} → tự kết nối lại VPN '{name}'", "info")
+                else:
+                    rem.append(name)
+            if rem != self.vpn_paused["nm_vpns"]:
+                self.vpn_paused["nm_vpns"] = rem
+                changed = True
+
+        if self.fixes and self.vpn_paused.get("systemd_vpns"):
+            rem = []
+            for unit in list(self.vpn_paused["systemd_vpns"]):
+                rc, _ = run(["systemctl", "start", unit], 15)
+                if rc == 0:
+                    changed = True
+                    event(f"[VPN] {reason} → tự bật lại {unit}", "info")
+                else:
+                    rem.append(unit)
+            if rem != self.vpn_paused["systemd_vpns"]:
+                self.vpn_paused["systemd_vpns"] = rem
+                changed = True
+
+        if changed:
+            self._save_vpn_paused()
+        self.vpn_state = {
+            "tailscale": ts_st or "unavailable",
+            "auto_paused": self._paused_any(),
+            "allow_wired": bool(self.allow_internal_vpn),
+            "paused_vpns": self._paused_names(),
+        }
+        return changed
+
+    # -- chuyen qua lai Tailscale <-> NordVPN (chi khi nguoi dung bam nut)
+    def _nord_set(self, key, on):
+        """Dat killswitch/autoconnect roi DOC LAI de chac chan (rc cua CLI khong dang tin)."""
+        label = {"killswitch": "Kill Switch", "autoconnect": "tự động kết nối NordVPN"}[key]
+        info = nord_info()
+        if info["ok"] and info[key] == on:
+            return True
+        rc, out = nord_cli("set", key, "on" if on else "off", timeout=20)
+        info = nord_info()
+        ok = info["ok"] and info[key] == on
+        event(f"[VPN] {'Bật' if on else 'Tắt'} {label}" + ("" if ok else f" — lỗi: {out.strip()[-120:]}"),
+              "info" if ok else "warn")
+        return ok
+
+    def _nord_link(self, up):
+        if nord_connected() == up:
+            return True
+        rc, out = nord_cli("connect" if up else "disconnect", timeout=45 if up else 20)
+        info = nord_info()
+        ok = info["ok"] and info["connected"] == up
+        event(f"[VPN] {'Kết nối' if up else 'Ngắt'} NordVPN" + ("" if ok else f" — lỗi: {out.strip()[-120:]}"),
+              "info" if ok else "warn")
+        return ok
+
+    def _ts_online(self):
+        rc, out = run(["tailscale", "status", "--json"], 5)
+        try:
+            j = json.loads(out)
+            return j.get("BackendState") == "Running" and bool((j.get("Self") or {}).get("Online"))
+        except Exception:
+            return False
+
+    def _ts_link(self, up):
+        if not up:
+            rc, out = run(["tailscale", "down"], 12)
+            ok = self._ts_backend_state() == "Stopped"
+        else:
+            rc, out = run(["tailscale", "up", "--accept-dns=false", "--timeout=20s"], 26)
+            ok = False
+            deadline = time.monotonic() + 15
+            while rc == 0 and not ok and time.monotonic() < deadline:
+                ok = self._ts_online()
+                if not ok:
+                    time.sleep(1)
+        event(f"[VPN] {'Bật' if up else 'Ngắt'} Tailscale"
+              + ("" if ok else f" — lỗi: {out.strip()[-120:] or 'chưa thấy online'}"), "info" if ok else "warn")
+        return ok
+
+    def switch_vpn(self, target):
+        """target: 'tailscale' | 'nordvpn'. That bai -> tra lai trang thai truoc khi bam."""
+        if not self.vpn_lock.acquire(timeout=90):
+            return False, "netmon đang tự ngắt/nối VPN — thử lại sau ít phút"
+        self.vpn_switching = True
+        try:
+            iso = getattr(self, "iso_state", {}) or {}
+            if self.cfg.get("isolation", {}).get("enabled") and not iso.get("ext_ok") and not self.allow_internal_vpn:
+                return False, "Chưa đổi gì: không có đường ngoài (USB Wi-Fi / iPhone)"
+            prev, ts = nord_info(), self._ts_backend_state()
+            if not prev["ok"]:
+                return False, "Chưa đổi gì: không đọc được trạng thái NordVPN"
+            if ts not in ("Running", "Starting", "Stopped"):
+                return False, f"Chưa đổi gì: Tailscale chưa sẵn sàng ({ts or 'không chạy'}) — cần đăng nhập trước"
+            nord_was = prev["connected"] or bool(self.vpn_paused.get("nordvpn"))
+            ts_was = ts != "Stopped" or bool(self.vpn_paused.get("tailscale"))
+            ok = self._to_tailscale() if target == "tailscale" else self._to_nordvpn()
+            if ok:
+                self.vpn_paused["tailscale"] = self.vpn_paused["nordvpn"] = False
+                self.vpn_want_resume = False
+                self._save_vpn_paused()
+                return True, ("Đang dùng Tailscale. NordVPN và Kill Switch đã tắt — máy ra Internet bằng IP thật"
+                              if target == "tailscale" else
+                              "Đang dùng NordVPN, Kill Switch đã bật. Tailscale đã tắt")
+            event("[VPN] Chuyển không thành công → trả lại như trước", "warn")
+            return False, self._vpn_restore(target, prev, nord_was, ts_was)
+        finally:
+            _nord_fw["t"] = -99.0
+            self.public["t"] = 0.0
+            self.nord = nord_info()
+            self.vpn_state = dict(self.vpn_state, tailscale=self._ts_backend_state() or "unavailable",
+                                  auto_paused=self._paused_any(), paused_vpns=self._paused_names())
+            self.vpn_switching = False
+            self.vpn_lock.release()
+
+    def _to_tailscale(self):
+        # Tat het phia NordVPN truoc: con Kill Switch thi 'tailscale up' chi treo
+        return (self._nord_set("autoconnect", False) and self._nord_link(False)
+                and self._nord_set("killswitch", False) and self._ts_link(True))
+
+    def _to_nordvpn(self):
+        # Kill Switch bat SAU khi da ket noi duoc, de loi ket noi khong lam mat mang
+        return (self._ts_link(False) and self._nord_link(True)
+                and self._nord_set("killswitch", True) and self._nord_set("autoconnect", True))
+
+    def _vpn_restore(self, target, prev, nord_was, ts_was):
+        bad = []
+        if target == "tailscale":
+            if not ts_was and not self._ts_link(False):
+                bad.append("Tailscale chưa ngắt được")
+            # Kill Switch truoc, ket noi sau: khong de lo IP that trong luc khoi phuc
+            if not self._nord_set("killswitch", prev["killswitch"]):
+                bad.append("Kill Switch CHƯA trả lại được")
+            if nord_was and not self._nord_link(True):
+                self.vpn_paused["nordvpn"] = True
+                bad.append("NordVPN chưa nối lại được, netmon sẽ tự thử tiếp")
+            if not self._nord_set("autoconnect", prev["autoconnect"]):
+                bad.append("tự động kết nối NordVPN chưa trả lại được")
+        else:
+            if not self._nord_set("autoconnect", prev["autoconnect"]):
+                bad.append("tự động kết nối NordVPN chưa trả lại được")
+            if not self._nord_set("killswitch", prev["killswitch"]):
+                bad.append("Kill Switch chưa trả lại được")
+            if not nord_was and not self._nord_link(False):
+                bad.append("NordVPN chưa ngắt được")
+            if ts_was and not self._ts_link(True):
+                self.vpn_paused["tailscale"] = True
+                bad.append("Tailscale chưa bật lại được, netmon sẽ tự thử tiếp")
+        self._save_vpn_paused()
+        name = "Tailscale" if target == "tailscale" else "NordVPN"
+        return f"Không chuyển được sang {name}. " + ("Còn vướng: " + "; ".join(bad) if bad else "Đã trả lại như trước")
+
+    # -- INT3 (enp1s0): mang mac dinh qua Host. host_off = tat han, chi dung iPhone / USB Wi-Fi
+    def host_off(self):
+        return bool(self.cfg.get("isolation", {}).get("host_off"))
+
+    def host_devs(self):
+        """[(key, card)] cua cac card noi bo dang co trong may."""
+        keys = [k for k in self.cfg.get("isolation", {}).get("internal", []) if k in self.cfg["links"]]
+        return [(k, d) for k, d in ((k, find_dev(self.cfg["links"][k]["match"])) for k in keys) if d]
+
+    def host_autoconnect(self, on):
+        """Ghi vao profile de lan mo may sau NetworkManager khong tu bat INT3 (truoc ca khi netmon chay)."""
+        want = "yes" if on else "no"
+        for key, _ in self.host_devs():
+            for prof in self.profiles(key):
+                rc, out = run(["nmcli", "-g", "connection.autoconnect", "connection", "show", prof], 6)
+                if rc == 0 and out.strip() != want:
+                    rc, out = run(["nmcli", "connection", "modify", prof, "connection.autoconnect", want], 15)
+                    event(f"[INT3] Profile {prof}: {'tự bật' if on else 'không tự bật'} khi mở máy"
+                          + ("" if rc == 0 else f" — lỗi: {out.strip()[:100]}"), "info" if rc == 0 else "warn")
+
+    def enforce_host_off(self):
+        """INT3 dang len thi tat ngay. Khong phu thuoc nut Tu sua, khong cho duong ngoai."""
+        if not self.fixes:
+            return
+        with self.host_lock:
+            if not self.host_off():
+                return
+            nmd, addrs = nm_devices(), ip4_all()
+            for _, dev in self.host_devs():
+                st = (nmd.get(dev) or {}).get("state") or ""
+                if not addrs.get(dev) and not st.startswith("connect"):
+                    continue
+                run(["nmcli", "device", "set", dev, "autoconnect", "no"], 8)
+                rc, out = run(["nmcli", "device", "disconnect", dev], 20)
+                if rc == 0:
+                    event(f"[INT3] Tắt {dev} (mạng qua Host) — chỉ dùng iPhone / USB Wi-Fi", "warn")
+                elif time.monotonic() - self.host_err > 60 or not self.host_err:
+                    self.host_err = time.monotonic()
+                    event(f"[INT3] CHƯA tắt được {dev}: {out.strip()[:120]}", "warn")
+
+    def host_off_boot(self):
+        """Luc mo may: canh INT3 moi giay trong 30 giay dau, khong cho vong kiem tra 15 giay."""
+        try:
+            if self.host_off():
+                self.host_autoconnect(False)
+        except Exception as e:
+            event(f"[INT3] Lỗi đặt profile: {e}", "warn")
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            try:
+                self.enforce_host_off()
+            except Exception as e:
+                event(f"[INT3] Lỗi khi tắt: {e}", "warn")
+            time.sleep(1)
+        if self.host_off():
+            self.host_autoconnect(False)  # lan dau co the qua som, NetworkManager chua san sang
+
+    def host_back_on(self):
+        self.host_autoconnect(True)
+        devs, ok = self.host_devs(), True
+        for _, dev in devs:
+            with self.host_lock:
+                if self.host_off():
+                    return False, "Đã có lệnh tắt INT3, bỏ qua"
+                run(["nmcli", "device", "set", dev, "autoconnect", "yes"], 8)
+                rc, out = run(["nmcli", "device", "connect", dev], 45)
+            ok = ok and rc == 0
+            event(f"[INT3] Bật lại {dev}" + ("" if rc == 0 else f" — lỗi: {out.strip()[:120]}"), "info" if rc == 0 else "warn")
+        return (ok and bool(devs)), ("INT3 đã bật lại; netmon vẫn cách ly khi có Wi-Fi / iPhone" if ok and devs
+                                     else "Chưa bật lại được INT3")
+
     # -- cach ly khoi Windows + Tailscale chi di duong ngoai
     def sync_isolation(self, links, hung):
         iso = self.cfg.get("isolation", {})
         res = {"enabled": bool(iso.get("enabled")), "ext_ok": False, "isolated": [], "ts_dev": None,
-               "ts_blocked": False, "ts_rule": False, "dns_leak": [], "changed": False, "ext_devs": []}
+               "ts_blocked": False, "ts_rule": False, "dns_leak": [], "changed": False, "ext_devs": [],
+               "allow_wired_vpn": bool(self.allow_internal_vpn), "vpn_auto_paused": False}
         if not iso.get("enabled") or hung:
             return res
         now = time.time()
         ext = [links[k] for k in iso.get("external", []) if k in links]
         internal = [links[k] for k in iso.get("internal", []) if k in links]
+        internal_devs = [l["dev"] for l in internal if l["dev"]]
         ext_ok = any(l.get("health") == "ok" for l in ext)
+        # giu duong ngoai trong 1-2 nhip rung 4G (van con card + IP + route), nhung rut cap/tat hotspot -> mat ngay
+        ext_holding = ext_ok or any(
+            l.get("dev") and l.get("ip4") and l.get("route") and l.get("health") == "failing"
+            for l in ext
+        )
         res["ext_ok"] = ext_ok
         res["ext_devs"] = [l["dev"] for l in ext if l["dev"]]
 
-        # 1) ens37: co duong ngoai -> tu bo default route + DNS (an toan, chay ca khi autofix TAT);
-        #    mat duong ngoai -> tu tra lai lam du phong (neu cho phep)
+        allow_wired = bool(self.allow_internal_vpn)
+        cfg_ext_only = bool(iso.get("tailscale_external_only", True))
+        ts_ext_only = cfg_ext_only and not allow_wired
+        tbl, pref, mark = str(iso.get("table", 100)), str(iso.get("rule_pref", 5200)), iso.get("ts_mark", "0x80000/0xff0000")
+        guard_nft = iso.get("ts_guard", "nft") == "nft"
+
+        # 0) BAO VE TRUOC: khi che do chong ZTNA dang BAT (mac dinh), luon dam bao nft chan enp1s0
+        #    va tu ngat Tailscale/VPN TRUOC KHI cho enp1s0 lam duong du phong (khong lo ca goi lan DNS).
+        if ts_ext_only and guard_nft:
+            res["ts_rule"] = self.ensure_ts_guard(internal_devs, mark)
+            if self.fixes:
+                for fam in ("-4", "-6"):
+                    rc, out = run(["ip", fam, "rule", "show", "pref", pref], 5)
+                    if f"lookup {tbl}" in out:
+                        run(["ip", fam, "rule", "del", "pref", pref], 5)
+                        run(["ip", fam, "route", "flush", "table", tbl], 5)
+                        event(f"[I13] Gỡ cơ chế cũ {fam} (luật {pref} + bảng {tbl}) → dùng tường lửa nft", "info")
+        if ts_ext_only and not ext_holding:
+            with self.vpn_lock:  # dang chuyen VPN thi doi xong roi ngat, TRUOC khi mo duong enp1s0
+                self.pause_vpns("Mất đường ngoài (USB Wi-Fi / iPhone)")
+
+        # 1) enp1s0/ens37: co duong ngoai -> tu bo default route + DNS (an toan, chay ca khi autofix TAT);
+        #    mat duong ngoai -> tu tra lai lam du phong cho mang thuong (SAU KHI da ngat VPN)
         for l in internal:
             dev = l["dev"]
             if not dev or not l["ip4"]:
@@ -572,43 +1081,33 @@ class Monitor:
             if ext_ok and not has_route:
                 rc_d, out_d = run(["resolvectl", "status", dev], 5)
                 has_dns = bool(re.search(r"Default Route:\s*yes", out_d) and re.search(r"DNS Servers?:\s*\S", out_d))
-            cool = now - self.iso_last.get(dev, 0) > 30
-            if ext_ok and (has_route or has_dns) and self.fixes and cool:
+            cool_iso = (now - self.iso_last.get(dev, 0) > 30) or (self.iso_last_mode.get(dev) != "iso")
+            cool_fb = (now - self.iso_last.get(dev, 0) > 30) or (self.iso_last_mode.get(dev) != "fb")
+            if ext_ok and (has_route or has_dns) and self.fixes and cool_iso:
                 rc, out = run(["nmcli", "device", "modify", dev,
                                "ipv4.never-default", "yes", "ipv6.never-default", "yes",
                                "ipv4.ignore-auto-dns", "yes", "ipv6.ignore-auto-dns", "yes",
                                "ipv4.dns", "", "ipv6.dns", ""], 20)
                 self.iso_last[dev] = now
+                self.iso_last_mode[dev] = "iso"
                 res["changed"] = True
-                event(f"[I13] Có đường ngoài → cách ly {dev}: bỏ default route và DNS (không đi qua Windows)"
+                event(f"[I13] Có đường ngoài → cách ly {dev}: bỏ default route và DNS (không đi qua Host/ZTNA)"
                       + ("" if rc == 0 else f" — lỗi: {out.strip()[:100]}"), "warn")
-            elif not ext_ok and not has_route and iso.get("fallback_internal", True) and self.fixes and cool:
+            elif not ext_holding and not has_route and iso.get("fallback_internal", True) and not self.host_off() and self.fixes and cool_fb:
                 rc, out = run(["nmcli", "device", "reapply", dev], 20)
                 self.iso_last[dev] = now
+                self.iso_last_mode[dev] = "fb"
                 res["changed"] = True
-                event(f"[I13] Không còn đường ngoài → cho {dev} làm đường dự phòng (đi qua Windows)"
+                event(f"[I13] Không còn đường ngoài → cho {dev} làm đường dự phòng cho mạng thường"
                       + ("" if rc == 0 else f" — lỗi: {out.strip()[:100]}"), "warn")
         if res["changed"]:
             time.sleep(2)
         routes_now = default_routes()
         res["isolated"] = [l["dev"] for l in internal if l["dev"] and l["ip4"] and l["dev"] not in routes_now]
+        internal_isolated = all(l["dev"] not in routes_now for l in internal if l["dev"] and l["ip4"])
 
-        # 2) Tailscale: luat uu tien rule_pref (truoc luat 5210 cua Tailscale) -> bang rieng chi co duong ngoai
-        tbl, pref, mark = str(iso.get("table", 100)), str(iso.get("rule_pref", 5200)), iso.get("ts_mark", "0x80000/0xff0000")
-        guard_nft = iso.get("ts_guard", "nft") == "nft"
-        if iso.get("tailscale_external_only", True) and guard_nft:
-            # Che do "nft" (mac dinh): khong sao chep route vao bang rieng (bi lech moi khi card
-            # rot/cam lai). Chi 1 luat tuong lua co dinh: goi Tailscale (fwmark) di ra card noi bo
-            # -> reject. Tailscale dung bang main nhu binh thuong -> card ngoai len la chay ngay.
-            res["ts_rule"] = self.ensure_ts_guard([l["dev"] for l in internal if l["dev"]], mark)
-            if self.fixes:
-                for fam in ("-4", "-6"):
-                    rc, out = run(["ip", fam, "rule", "show", "pref", pref], 5)
-                    if f"lookup {tbl}" in out:
-                        run(["ip", fam, "rule", "del", "pref", pref], 5)
-                        run(["ip", fam, "route", "flush", "table", tbl], 5)
-                        event(f"[I13] Gỡ cơ chế cũ {fam} (luật {pref} + bảng {tbl}) → dùng tường lửa nft", "info")
-        elif iso.get("tailscale_external_only", True):
+        # 2) Tailscale: che do table cu hoac cho phep di qua card noi bo (nut goc BAT / config tat)
+        if ts_ext_only and not guard_nft:
             ok_rules = True
             for fam in ("-4", "-6"):
                 rc, out = run(["ip", fam, "rule", "show", "pref", pref], 5)
@@ -619,9 +1118,6 @@ class Monitor:
                         event(f"[I13] Thêm luật định tuyến {fam}: gói Tailscale → bảng {tbl} (chỉ đường ngoài)", "info")
                         ok_rules = True
             res["ts_rule"] = ok_rules
-            # route mong muon cho bang Tailscale.
-            # QUAN TRONG: them route LINK (scope link) TRUOC route default -> khi cai default
-            # qua gateway vao bang rieng, gateway da reachable (neu khong se loi "invalid gateway").
             want = {"-4": [], "-6": []}
             for l in ext:
                 dev = l["dev"]
@@ -643,11 +1139,8 @@ class Monitor:
                 want[fam].append(["unreachable", "default", "metric", "9999"])
                 sig = json.dumps(want[fam])
                 rc, cur = run(["ip", fam, "route", "show", "table", tbl], 4)
-                # Kernel tu xoa route cua card khi card rot (vd iPhone rot/cam lai) -> sig van y het
-                # nhung bang chi con "unreachable" => kiem tra noi dung that, khong chi tin sig.
                 need_devs = {r[r.index("dev") + 1] for r in want[fam] if r[0] != "unreachable" and "dev" in r}
                 stale = "unreachable default" not in cur or any(f"dev {d}" not in cur for d in need_devs)
-                # Bang Tailscale chi la dinh tuyen (an toan) -> sua khi stale ke ca autofix TAT.
                 if (self.iso_force() or (stale and self.fixes)) and (self.ts_sig.get(fam) != sig or stale):
                     run(["ip", fam, "route", "flush", "table", tbl], 5)
                     all_ok = True
@@ -659,10 +1152,11 @@ class Monitor:
                         event(f"[I13] Cập nhật bảng route Tailscale {fam}: "
                               + (", ".join(r[4] if r[0] == "default" and len(r) > 4 else "" for r in want[fam] if r[0] == "default") or "không có đường ngoài → chặn"),
                               "info")
-                    # R1: chi cache signature khi MOI replace thanh cong -> loi thi tick sau (trong force-window) tu thu lai
                     self.ts_sig[fam] = sig if all_ok else None
-        else:
-            # Cho phep Tailscale di ca card noi bo (ens37 -> Windows/ZTNA): go moi co che chan.
+        elif not ts_ext_only:
+            # Cho phep Tailscale/VPN di ca card noi bo (nut "VPN qua enp1s0" dang BAT trong RAM).
+            # QUAN TRONG: Neu dang bat bang nut tam thoi (cfg_ext_only=True), CHI go bang nft trong RAM,
+            # GIU NGUYEN file /etc/netmon/tsguard.nft tren dia de lan reboot sau luon tu chan an toan!
             res["ts_allow_internal"] = True
             res["ts_rule"] = True
             if self.fixes:
@@ -671,24 +1165,48 @@ class Monitor:
                     if f"lookup {tbl}" in out:
                         run(["ip", fam, "rule", "del", "pref", pref], 5)
                         run(["ip", fam, "route", "flush", "table", tbl], 5)
-                        event(f"[I13] Gỡ luật Tailscale {fam} (cho phép Tailscale đi {', '.join(l['dev'] for l in internal if l['dev']) or 'ens37'})", "info")
+                        event(f"[I13] Gỡ luật Tailscale {fam} (cho phép Tailscale đi {', '.join(internal_devs) or 'enp1s0'})", "info")
                 rc, _ = run(["nft", "list", "table", "inet", TSGUARD_TABLE], 5)
                 if rc == 0:
                     run(["nft", "delete", "table", "inet", TSGUARD_TABLE], 5)
-                    event("[I13] Gỡ tường lửa chặn Tailscale (đã cho phép Tailscale đi qua Windows/ZTNA)", "warn")
-                # file nap luc boot (netmon-tsguard.service): de trung tinh -> khong chan
-                neutral = f"table inet {TSGUARD_TABLE}\ndelete table inet {TSGUARD_TABLE}\n"
-                try:
-                    with open(TSGUARD_FILE) as f:
-                        cur_file = f.read()
-                except OSError:
-                    cur_file = None
-                if cur_file is not None and cur_file != neutral:
+                    event("[I13] Tạm gỡ tường lửa chặn Tailscale trên enp1s0 (chế độ không ZTNA — tự khóa lại sau reboot)", "warn")
+                if not cfg_ext_only:
+                    neutral = f"table inet {TSGUARD_TABLE}\ndelete table inet {TSGUARD_TABLE}\n"
                     try:
-                        with open(TSGUARD_FILE, "w") as f:
-                            f.write(neutral)
-                    except OSError as e:
-                        event(f"[I13] Không ghi được {TSGUARD_FILE}: {e}", "warn")
+                        with open(TSGUARD_FILE) as f:
+                            cur_file = f.read()
+                    except OSError:
+                        cur_file = None
+                    if cur_file is not None and cur_file != neutral:
+                        try:
+                            with open(TSGUARD_FILE, "w") as f:
+                                f.write(neutral)
+                        except OSError as e:
+                            event(f"[I13] Không ghi được {TSGUARD_FILE}: {e}", "warn")
+
+        # 2.5) Tu dong ket noi lai Tailscale/VPN khi:
+        #      - Co duong ngoai (Wi-Fi / iPhone) VA card noi bo da duoc cach ly; HOAC
+        #      - Nguoi dung da BAT nut "VPN qua enp1s0 (Khong ZTNA)"
+        if self.vpn_lock.acquire(blocking=False):  # dang chuyen VPN bang nut -> bo qua nhip nay
+            try:
+                if ext_ok and not self.vpn_paused.get("nordvpn"):
+                    self.heal_nord()
+                if allow_wired:
+                    self.resume_vpns("Đã bật chế độ VPN qua enp1s0 (không ZTNA)", force_ts=self.vpn_want_resume)
+                elif ext_ok and internal_isolated:
+                    self.resume_vpns("Đã có đường ngoài (USB Wi-Fi / iPhone)")
+                elif ext_holding:
+                    ts_st = self._ts_backend_state()
+                    self.vpn_state = {
+                        "tailscale": ts_st or "unavailable",
+                        "auto_paused": self._paused_any(),
+                        "allow_wired": False,
+                        "paused_vpns": self._paused_names(),
+                    }
+            finally:
+                self.vpn_lock.release()
+        res["vpn_auto_paused"] = bool(self.vpn_state.get("auto_paused"))
+        res["ts_backend"] = self.vpn_state.get("tailscale")
 
         # 3) Kiem chung: goi Tailscale that su ra card nao?
         rc, out = run(["ip", "route", "get", "1.1.1.1", "mark", "0x80000"], 4)
@@ -699,7 +1217,7 @@ class Monitor:
             res["ts_dev"] = mm.group(1) if mm else None
             # che do nft: route tro ra card noi bo nhung tuong lua reject -> thuc te la "bi chan"
             if (guard_nft and res["ts_rule"] and not res.get("ts_allow_internal")
-                    and res["ts_dev"] in [l["dev"] for l in internal if l["dev"]]):
+                    and res["ts_dev"] in internal_devs):
                 res["ts_blocked"], res["ts_dev"] = True, None
         # DNS co bi gui qua card noi bo khong?
         if ext_ok:
@@ -810,6 +1328,9 @@ class Monitor:
         """I15: phat hien dai IPv6 chet tren duong ngoai va xu ly. Tra ve dict ket qua cho tung card."""
         g = self.cfg.get("ipv6_guard", {})
         res = {"enabled": bool(g.get("enabled")), "links": {}}
+        if res["enabled"] and nord_fw_active():
+            # NordVPN chan IPv6 co chu y -> khong phai loi, dung ket noi lai card
+            res.update(enabled=False, why="Bỏ qua: NordVPN chủ động chặn IPv6")
         if not res["enabled"] or hung:
             return res
         st_all = self.__dict__.setdefault("v6st", {})
@@ -971,13 +1492,23 @@ class Monitor:
         self.clock_delta = delta
         recently_resumed = self.resumed_at and now - self.resumed_at < 300
 
-        # I4: tien trinh ket trong kernel
-        ds = dstate_procs()
-        if ds:
-            self.dstate_since = self.dstate_since or now
-        else:
-            self.dstate_since = None
-        hung = bool(self.dstate_since and now - self.dstate_since >= 40)
+        # I4: tien trinh ket trong kernel (chi tinh khi cung 1 PID dung yen ctxt_switches >= 40s)
+        mono = time.monotonic()
+        cur_d = dstate_procs()
+        new_track = {}
+        ds = []
+        for pid, (comm, vcs, nvcs) in cur_d.items():
+            prev = self.dstate_track.get(pid)
+            if prev and prev[0] == comm and prev[1] == vcs and prev[2] == nvcs:
+                since = prev[3]
+            else:
+                since = mono
+            new_track[pid] = (comm, vcs, nvcs, since)
+            if mono - since >= 40:
+                ds.append(comm)
+        self.dstate_track = new_track
+        self.dstate_since = min((v[3] for v in new_track.values()), default=None)
+        hung = bool(ds)
         mods = modules_loaded()
         old_drv = "rtw88_8821au" in mods
         # Quan ly driver Wi-Fi chu dong (nap/go ngoai usb_hub_wq) neu config bat
@@ -1011,9 +1542,14 @@ class Monitor:
         else:
             chk("I8", "PASS", "Networking enabled")
 
+        # INT3: tat truoc khi doc trang thai card, de ca vong nay thay dung thuc te
+        self.enforce_host_off()
         nmd = nm_devices()
         routes = default_routes()
         addrs = ip4_all()
+        host_devs = [d for _, d in self.host_devs()]
+        host_up = [d for d in host_devs if addrs.get(d)]
+        int3_off = self.host_off() and not host_up
 
         # ---- links
         links = {}
@@ -1055,7 +1591,7 @@ class Monitor:
         for key, lk in links.items():
             h = self.health[key]
             if key not in to_probe:
-                lk["health"] = "isolated" if key in iso_now else "n/a"
+                lk["health"] = "isolated" if key in iso_now else "off" if int3_off and lk["dev"] in host_devs else "n/a"
                 h["ok"] = h["fail"] = 0
                 lk["hist"] = list(self.hist[key])
                 continue
@@ -1105,6 +1641,8 @@ class Monitor:
         self.sync_link_dns(links, hung)
 
         # ---- I13: cach ly khoi Windows/ZTNA + Tailscale chi di duong ngoai
+        if not self.vpn_switching:
+            self.nord = nord_info()
         iso_res = self.sync_isolation(links, hung)
         if iso_res["changed"]:
             routes = default_routes()
@@ -1116,7 +1654,9 @@ class Monitor:
             chk("I13", "N/A", "Bỏ qua khi hệ thống đang kẹt")
         else:
             p13 = []
-            if iso_res["ext_ok"] and not iso_res["isolated"]:
+            if self.host_off() and host_up:
+                p13.append(f"INT3 ({', '.join(host_up)}) vẫn đang bật dù đã đặt tắt")
+            elif iso_res["ext_ok"] and not iso_res["isolated"] and not int3_off:
                 p13.append("có đường ngoài nhưng ens37 chưa được cách ly")
             if iso_res["dns_leak"]:
                 p13.append("DNS vẫn gửi qua " + ", ".join(iso_res["dns_leak"]))
@@ -1124,24 +1664,32 @@ class Monitor:
                 p13.append("thiếu luật định tuyến cho Tailscale")
             internal_devs = [links[k]["dev"] for k in cfg["isolation"].get("internal", []) if k in links]
             if iso_res["ts_dev"] and iso_res["ts_dev"] in internal_devs and not iso_res.get("ts_allow_internal"):
-                p13.append(f"đường hầm Tailscale đang đi qua {iso_res['ts_dev']} (Windows/ZTNA)")
-            ts_txt = (f"Tailscale ra Internet qua {iso_res['ts_dev']}" if iso_res["ts_dev"]
-                      else "Tailscale bị chặn (không có đường ngoài)")
-            if iso_res.get("ts_allow_internal"):
-                ts_txt += " (cho phép cả ens37/ZTNA)"
-            mode = ("đang cách ly " + ", ".join(iso_res["isolated"])) if iso_res["isolated"] else \
-                ("không có đường ngoài → ens37 làm dự phòng" if not iso_res["ext_ok"] else "chưa cách ly")
+                p13.append(f"đường hầm Tailscale đang đi qua {iso_res['ts_dev']} (Host/ZTNA)")
+            if iso_res.get("allow_wired_vpn"):
+                ts_txt = (f"Tailscale/VPN qua {iso_res['ts_dev'] or 'enp1s0'} (đang bật chế độ không ZTNA — tự tắt sau reboot)")
+            elif iso_res.get("vpn_auto_paused") or iso_res.get("ts_backend") == "Stopped":
+                ts_txt = "Tailscale/VPN đã tự ngắt & chặn trên enp1s0 (tự nối lại khi có USB Wi-Fi / iPhone)"
+            elif iso_res["ts_dev"]:
+                ts_txt = f"Tailscale ra Internet qua {iso_res['ts_dev']}"
+            else:
+                ts_txt = "Tailscale bị chặn (không có đường ngoài)"
+            mode = f"INT3 ({', '.join(host_devs) or 'không có card'}) đã tắt" if int3_off else \
+                ("đang cách ly " + ", ".join(iso_res["isolated"])) if iso_res["isolated"] else \
+                ("không có đường ngoài → enp1s0 làm dự phòng mạng thường" if not iso_res["ext_ok"] else "chưa cách ly")
             if p13:
                 chk("I13", "FAIL", "; ".join(p13))
                 inc("I13", "crit" if "Tailscale" in " ".join(p13) else "warn",
-                    "Lưu lượng có thể đi qua Windows/ZTNA", "; ".join(p13),
+                    "Lưu lượng có thể đi qua Host/ZTNA", "; ".join(p13),
                     ["Bấm 'Áp lại cấu hình' để netmon cách ly lại",
-                     "Kiểm tra: sudo nft list table inet netmon_tsguard ; resolvectl status ens37"],
+                     "Kiểm tra: sudo nft list table inet netmon_tsguard ; resolvectl status enp1s0"],
                     [{"id": "reapply", "label": "Áp lại cấu hình"}])
             else:
-                chk("I13", "PASS" if iso_res["ext_ok"] or iso_res["ts_blocked"] else "WARN", f"{mode}; {ts_txt}")
+                chk("I13", "PASS" if iso_res["ext_ok"] or iso_res["ts_blocked"] or iso_res.get("allow_wired_vpn") else "WARN", f"{mode}; {ts_txt}")
         self.iso_state = {"isolated": iso_res["isolated"], "ts_dev": iso_res["ts_dev"],
-                          "ts_blocked": iso_res["ts_blocked"], "ext_ok": iso_res["ext_ok"]}
+                          "ts_blocked": iso_res["ts_blocked"], "ext_ok": iso_res["ext_ok"],
+                          "allow_wired_vpn": iso_res.get("allow_wired_vpn", False),
+                          "vpn_auto_paused": iso_res.get("vpn_auto_paused", False),
+                          "ts_backend": iso_res.get("ts_backend")}
 
         # ---- I14: Tailscale chi route toi dia chi cho phep
         tr_res = self.sync_ts_routes(hung)
@@ -1165,7 +1713,7 @@ class Monitor:
         # ---- I15: IPv6 tren duong ngoai con song khong (dai IPv6 cu chet -> ket noi treo)
         v6 = self.ipv6_guard(links, hung)
         if not v6["enabled"]:
-            chk("I15", "N/A", "Đã tắt kiểm tra IPv6")
+            chk("I15", "N/A", v6.get("why") or "Đã tắt kiểm tra IPv6")
         elif hung:
             chk("I15", "N/A", "Bỏ qua khi hệ thống đang kẹt")
         elif not v6["links"]:
@@ -1228,14 +1776,15 @@ class Monitor:
                             args += ["802-3-ethernet.mac-address", mac]
                         event(f"[I12] Gắn lại profile {ssh_prof} vào {s['dev']}" + (f" (MAC {mac})" if mac else ""), "warn")
                         run(args, 15)
-                        run(["nmcli", "connection", "up", ssh_prof, "ifname", s["dev"]], 30)
+                        if not int3_off:
+                            run(["nmcli", "connection", "up", ssh_prof, "ifname", s["dev"]], 30)
                         for c in fix_conns:
                             event(f"[I12] Bật lại profile đúng cho card bị áp nhầm: {c}", "warn")
                             run(["nmcli", "connection", "up", c], 45)
                     time.sleep(3)
                     a = ip4_all()
                     still = [d for d in wrong if a.get(d, "").split("/")[0] == s["ip"]]
-                    ok = not still and a.get(s["dev"], "").startswith(s["ip"])
+                    ok = not still and (int3_off or a.get(s["dev"], "").startswith(s["ip"]))
                     return ok, (f"{s['dev']} = {a.get(s['dev'])}, " + ", ".join(f"{d} = {a.get(d)}" for d in wrong)) if ok \
                         else f"Vẫn lệch: {', '.join(still) or s['dev']} — chạy tay các lệnh gợi ý"
                 run_task(f"Sửa profile SSH bị áp nhầm ({', '.join(wrong)})", "tự động", fix12, lambda ok: self.kick.set())
@@ -1269,7 +1818,8 @@ class Monitor:
         elif not routes:
             chk("I7", "FAIL", "Không có đường ra mặc định nào")
             inc("I7", "crit", "Không có đường ra Internet", "Không card nào có default route.",
-                ["Cắm iPhone hoặc TP-Link", "Kiểm tra ens37 có IP không"])
+                ["Cắm iPhone hoặc USB Wi-Fi", "INT3 (mạng qua Host) đang tắt theo cài đặt nên không làm dự phòng" if int3_off
+                 else "Kiểm tra ens37 có IP không"])
         elif active_key and links[active_key]["health"] in ("failing", "penalized") and not any_ok:
             chk("I7", "FAIL", "Mọi đường truyền đều không ra được Internet")
             inc("I7", "crit", "Mất Internet trên mọi đường", "Ping 1.1.1.1/8.8.8.8 thất bại qua mọi card.",
@@ -1546,7 +2096,10 @@ class Monitor:
         if s_ip and not hung:
             gw_ok = self.cached("sshgw", 60 if self.cache.get("sshgw", (0, True))[1] else 15,
                                 lambda: ping(s["dev"], s["gateway"])[0])
-        if not s_ip:
+        ssh_off = int3_off and s["dev"] in host_devs
+        if ssh_off:
+            chk("I9", "N/A", f"{s['dev']} đã tắt cùng INT3" + (f"; SSH qua {', '.join(alt)}" if alt else ""))
+        elif not s_ip:
             chk("I9", "FAIL", f"{s['dev']} không có IPv4")
             inc("I9", "warn", "Đường SSH ens33 không có IP", "IP tĩnh có thể đã bị đổi.",
                 [f"sudo nmcli con mod netplan-{s['dev']} connection.interface-name {s['dev']} ipv4.method manual ipv4.addresses {s['ip']}/24",
@@ -1645,11 +2198,16 @@ class Monitor:
                        sorted(checks, key=lambda x: int(x[1:]))],
             "incidents": incidents,
             "events": list(EVENTS)[:60],
-            "ssh": {"dev": s["dev"], "ip": s_ip, "alt": alt, "gw_ok": gw_ok},
+            "ssh": {"dev": s["dev"], "ip": s_ip, "alt": alt, "gw_ok": gw_ok, "off": ssh_off},
+            "host_off": self.host_off(), "host_up": host_up,
             "interval": cfg.get("interval", 15),
             "tick_ms": int((time.time() - now) * 1000),
             "epoch": time.time(),
             "isolation": getattr(self, "iso_state", {}),
+            "allow_wired_vpn": bool(self.allow_internal_vpn),
+            "vpn": getattr(self, "vpn_state", {}),
+            "nord": dict(self.nord),
+            "vpn_switching": self.vpn_switching,
             "location": {"current": self.loc.get("current"), "detected": self.loc.get("detected"),
                          "why": (self.loc.get("why") if self.loc.get("detected") == self.loc.get("current") or cfg.get("location_override")
                                  else f"vẫn giữ {cfg['locations'].get(self.loc.get('current') or '', {}).get('label', '—')}; lần kiểm tra mới: {self.loc.get('why')} (chờ xác nhận)"),
@@ -1891,6 +2449,8 @@ class Monitor:
             "fix_dns": ("Sửa DNS", fix_dns),
             "reapply": ("Áp lại cấu hình", reapply),
             "clear_penalties": ("Bỏ phạt & áp lại metric", reapply),
+            "vpn_tailscale": ("Chuyển sang Tailscale", lambda: self.switch_vpn("tailscale")),
+            "vpn_nordvpn": ("Chuyển sang NordVPN", lambda: self.switch_vpn("nordvpn")),
             "dkms_autoinstall": ("Build lại driver (dkms)",
                                  lambda: simple(["dkms", "autoinstall"], "dkms autoinstall", 900)),
         }
@@ -1907,6 +2467,41 @@ class Monitor:
             event(f"[LOC] Chế độ vị trí: {'tự động' if v == 'auto' else 'chọn tay → ' + self.cfg['locations'][v].get('label', v)}", "info")
             self.kick.set()
             return True, "Đã đổi chế độ vị trí"
+        if name == "toggle_wired_vpn":
+            if not self.fixes:
+                return False, "Chế độ chỉ kiểm tra"
+            if self.host_off() and not self.allow_internal_vpn:
+                return False, "INT3 đang tắt — bật lại INT3 trước"
+            self.allow_internal_vpn = not self.allow_internal_vpn
+            if self.allow_internal_vpn:
+                self.vpn_want_resume = True
+                event("[VPN] BẬT chế độ không ZTNA: cho phép Tailscale/VPN đi qua enp1s0 (không auto-disconnect; tự tắt sau reboot)", "warn")
+                self.kick.set()
+                return True, "Đã BẬT: cho phép VPN qua enp1s0 (tự tắt sau reboot)"
+            self.vpn_want_resume = False
+            event("[VPN] TẮT chế độ không ZTNA: chỉ cho Tailscale/VPN đi qua USB Wi-Fi / iPhone (mất sẽ tự ngắt)", "info")
+            self.kick.set()
+            return True, "Đã TẮT: chỉ cho VPN qua USB Wi-Fi / iPhone"
+        if name == "toggle_host_off":
+            if not self.fixes:
+                return False, "Chế độ chỉ kiểm tra"
+            off = not self.host_off()
+            self.cfg["isolation"]["host_off"] = off
+            save_config(self.cfg)
+            if off:
+                self.allow_internal_vpn = self.vpn_want_resume = False
+                event("[INT3] BẬT tự động tắt INT3: chỉ dùng iPhone / USB Wi-Fi", "info")
+
+                def off_job():
+                    self.host_autoconnect(False)
+                    self.enforce_host_off()
+                    up = [d for _, d in self.host_devs() if ip4(d)]
+                    return not up, f"INT3 vẫn còn bật: {', '.join(up)}" if up else "INT3 đã tắt, mở máy lại cũng không tự bật"
+                run_task("Tắt INT3", "bấm tay", off_job, lambda ok: self.kick.set())
+                return True, "Đang tắt INT3"
+            event("[INT3] TẮT tự động tắt INT3", "warn")
+            run_task("Bật lại INT3", "bấm tay", self.host_back_on, lambda ok: self.kick.set())
+            return True, "Đang bật lại INT3"
         if name == "toggle_autofix":
             self.cfg["autofix"] = not self.cfg.get("autofix", True)
             save_config(self.cfg)
@@ -1918,6 +2513,9 @@ class Monitor:
             return False, "Hành động không hợp lệ"
         if not self.fixes:
             return False, "Chế độ chỉ kiểm tra"
+        if name.startswith("vpn_") and any(t["status"] == "running" and t["name"] in
+                                           (jobs["vpn_tailscale"][0], jobs["vpn_nordvpn"][0]) for t in TASKS):
+            return False, "Đang chuyển VPN, chờ xong đã"
         if any(t["status"] == "running" and t["name"] == jobs[name][0] for t in TASKS):
             return False, "Tác vụ này đang chạy"
         label, fn = jobs[name]
@@ -1934,12 +2532,43 @@ class Monitor:
             if dev and default_routes().get(dev):
                 self.set_live_metric(dev, base)
 
+    def watch_links(self):
+        # Lang nghe su kien rut/cam card (enx/wlx) hoac doi default route -> phan ung <1s thay vi cho 15s
+        last_kick = 0.0
+        while True:
+            try:
+                p = subprocess.Popen(["ip", "monitor", "link", "route"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True, bufsize=1)
+                for line in p.stdout:
+                    s = re.sub(r"^\[[A-Z]+\]\s*", "", line.strip())
+                    if not s or "tailscale0" in s or " lo:" in s or "dev lo" in s:
+                        continue
+                    is_link = bool(re.match(r"^(Deleted\s+)?\d+:\s+\S+:", s))
+                    is_def_rt = "default " in s
+                    if not (is_link or is_def_rt):
+                        continue
+                    now_m = time.monotonic()
+                    if self.in_tick or (now_m - self.last_tick_end < 1.5):
+                        continue
+                    if now_m - last_kick >= 1.5:
+                        last_kick = now_m
+                        time.sleep(0.4)
+                        self.kick.set()
+                p.wait(timeout=5)
+            except Exception:
+                time.sleep(3)
+
     def loop(self):
         while True:
+            self.in_tick = True
             try:
                 self.tick()
             except Exception as e:
                 event(f"Lỗi vòng kiểm tra: {e}", "warn")
+            finally:
+                self.in_tick = False
+                self.last_tick_end = time.monotonic()
             self.kick.wait(self.cfg.get("interval", 15))
             self.kick.clear()
 
@@ -1997,8 +2626,9 @@ svg.spark{width:150px;height:36px}.lk .btns{display:flex;gap:6px;margin-top:10px
 @media (max-width:520px){svg.spark{width:110px}}
 </style></head><body><div class="wrap">
 <header><h1><span class="dot" id="dot"></span>Net Monitor <span class="pill" id="overall">…</span></h1>
-<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="small" id="next"></span><button id="autofix">Tự sửa</button><button onclick="act('recheck','Đang kiểm tra lại')">Kiểm tra lại</button></div></header>
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="small" id="next"></span><button id="int3"></button><button id="wiredvpn"></button><button id="autofix">Tự sửa</button><button onclick="act('recheck','Đang kiểm tra lại')">Kiểm tra lại</button></div></header>
 <div class="card stats" id="stats"></div>
+<div class="card" id="vpncard" style="display:none"><h2>VPN · chỉ dùng một bên mỗi lúc</h2><div class="links" id="vpns"></div><div class="small" id="vpnnote" style="margin-top:8px"></div></div>
 <div class="card" id="taskcard" style="display:none"><h2>Tác vụ</h2><div id="tasks"></div></div>
 <div id="incidents"></div>
 <div class="card"><h2>Đường truyền · thứ tự ưu tiên (trái → phải)</h2><div class="links" id="links"></div><div id="prio"></div></div>
@@ -2014,6 +2644,15 @@ function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');cle
 async function load(){try{const r=await fetch('/api/status',{cache:'no-store'});const j=await r.json();if(j&&j.time){S=j;lastOk=Date.now();render()}}catch(e){$('overall').className='pill crit';$('overall').textContent='Mất kết nối tới netmon';$('dot').className='dot crit'}}
 async function post(u,b,msg){try{const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json','X-Netmon':'1'},body:JSON.stringify(b)});const j=await r.json();toast(j.ok?(msg||j.msg):'Lỗi: '+j.msg)}catch(e){toast('Không gửi được lệnh')}setTimeout(load,1200)}
 function act(id,msg){post('/api/action',{name:id},msg||'Đã gửi lệnh')}
+const VPNQ={tailscale:'Chuyển sang Tailscale?\n\n• Kill Switch và NordVPN sẽ TẮT\n• Máy ra Internet bằng IP thật\n• Kết nối đang chạy qua NordVPN có thể bị ngắt',nordvpn:'Chuyển sang NordVPN?\n\n• Tailscale sẽ TẮT, phiên SSH/kết nối qua Tailscale sẽ mất\n• Kill Switch sẽ BẬT'};
+function vpnSwitch(k){if(confirm(VPNQ[k]))act('vpn_'+k,'Đang chuyển VPN…')}
+function vpnRender(){const n=S.nord||{},v=S.vpn||{};$('vpncard').style.display=n.ok?'':'none';if(!n.ok)return;
+const tsUp=v.tailscale==='Running',busy=!!S.vpn_switching||(S.tasks||[]).some(t=>t.status==='running'&&t.name.startsWith('Chuyển sang ')),yn=b=>b?'Bật':'Tắt';
+const box=(k,name,on,pill,rows,extra)=>`<div class="lk ${on?'active':''}"><div class="top"><span class="name">${name}</span>${pill}</div><div class="rows">${rows}</div><div class="btns">${extra||''}<button ${on||busy||!S.can_fix?'disabled':'class="primary"'} onclick="vpnSwitch('${k}')">${on?'Đang dùng':busy?'Đang chuyển…':'Dùng '+name}</button></div></div>`;
+const tsOn=tsUp&&!n.connected&&!n.killswitch,tsWait=v.auto_paused&&!tsUp&&!(v.paused_vpns||[]).length;
+$('vpns').innerHTML=box('tailscale','Tailscale',tsOn,tsUp?(n.connected||n.killswitch?'<span class="pill warn">Có thể bị NordVPN chặn</span>':'<span class="pill ok">Đang kết nối</span>'):`<span class="pill na">${tsWait?'Tạm ngắt':'Đang tắt'}</span>`,`<span>Trạng thái</span><span class="mono">${esc(v.tailscale||'—')}</span>`,tsOn&&n.autoconnect?`<button ${busy||!S.can_fix?'disabled':'class="primary"'} onclick="act('vpn_tailscale','Đang tắt tự kết nối NordVPN…')">Tắt tự kết nối NordVPN</button>`:'')
++box('nordvpn','NordVPN',n.connected&&n.killswitch&&!tsUp,n.connected?'<span class="pill ok">Đang kết nối</span>':'<span class="pill na">Đang tắt</span>',`<span>Máy chủ</span><span>${esc(n.connected&&n.where||'—')}</span><span>Kill Switch</span><span>${yn(n.killswitch)}</span><span>Tự động kết nối</span><span>${yn(n.autoconnect)}</span>`);
+$('vpnnote').textContent=!n.connected&&n.killswitch?'Kill Switch đang bật nhưng NordVPN chưa kết nối: máy có thể không ra được Internet.':tsOn&&n.autoconnect?'NordVPN vẫn bật tự động kết nối: khởi động lại máy là nó chạy lại và chặn Tailscale.':'Chuyển không thành công thì netmon tự trả lại như trước.'}
 function order(){return pending||S.priority}
 function move(i,d){const o=order().slice(),j=i+d;if(j<0||j>=o.length)return;[o[i],o[j]]=[o[j],o[i]];pending=o;render()}
 function makePrimary(k){const o=order().filter(x=>x!==k);o.unshift(k);pending=o;applyPrio()}
@@ -2021,11 +2660,15 @@ function applyPrio(){const o=pending;pending=null;post('/api/priority',{order:o}
 function spark(h){const v=h.filter(x=>x!=null);if(!h.length)return '<span class="small">chưa có dữ liệu</span>';const W=150,H=36,mx=Math.max(50,...v)*1.15,n=h.length,step=n>1?W/(n-1):W;let d='',fails='';
 h.forEach((x,i)=>{const X=(i*step).toFixed(1);if(x==null){fails+=`<line x1="${X}" y1="0" x2="${X}" y2="${H}" stroke="var(--crit)" stroke-width="2" opacity=".55"/>`;d+=' ';return}const Y=(H-2-(x/mx)*(H-6)).toFixed(1);d+=(d.trim()===''||d.endsWith(' ')?'M':'L')+X+' '+Y+' '});
 return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${fails}<path d="${d.replace(/\s+$/,'')}" fill="none" stroke="var(--acc)" stroke-width="1.8" stroke-linejoin="round"/></svg>`}
-function status(l){if(l.health==='isolated')return['info','Cách ly · chỉ dự phòng'];if(l.health==='ok')return['ok','Có Internet'];if(l.health==='penalized')return['crit','Mất Internet · đã hạ ưu tiên'];if(l.health==='failing')return['warn','Đang lỗi'];if(!l.dev)return['na',l.usb_expected?'Không có thiết bị':'Không có card'];if(!l.ip4)return['na',l.nm_state||'Chưa có IP'];return['na',l.nm_state||'—']}
+function status(l){if(l.health==='off')return['info','Đã tắt · không dùng mạng Host'];if(l.health==='isolated')return['info','Cách ly · chỉ dự phòng'];if(l.health==='ok')return['ok','Có Internet'];if(l.health==='penalized')return['crit','Mất Internet · đã hạ ưu tiên'];if(l.health==='failing')return['warn','Đang lỗi'];if(!l.dev)return['na',l.usb_expected?'Không có thiết bị':'Không có card'];if(!l.ip4)return['na',l.nm_state||'Chưa có IP'];return['na',l.nm_state||'—']}
 function render(){if(!S)return;const ov={ok:'Ổn định',warn:'Cảnh báo',crit:'Lỗi nghiêm trọng'}[S.overall];
 $('dot').className='dot '+S.overall;$('overall').className='pill '+S.overall;$('overall').textContent=ov;document.title=(S.overall==='ok'?'✓ ':'⚠ ')+'Net Monitor';
+const wv=$('wiredvpn');const aw=!!S.allow_wired_vpn;wv.textContent=aw?'VPN qua enp1s0: BẬT (Không ZTNA)':'VPN qua enp1s0: TẮT';wv.className=aw?'off':'on';wv.disabled=!S.can_fix;wv.title=aw?'Đang cho phép Tailscale/VPN đi qua Wired enp1s0 (không auto-disconnect). Tự tắt lại sau mỗi lần reboot VM.':'Mặc định an toàn: Tailscale/VPN chỉ đi qua USB Wi-Fi hoặc iPhone; mất cả 2 sẽ tự ngắt ngay. Bấm để cho phép đi qua enp1s0 khi Host không bật ZTNA.';wv.onclick=()=>act('toggle_wired_vpn',aw?'Đang tắt VPN qua enp1s0…':'Đang bật VPN qua enp1s0…');
+const i3=$('int3'),ho=!!S.host_off,hu=(S.host_up||[]).length>0;i3.textContent=ho?(hu?'INT3: đang tắt…':'INT3: ĐÃ TẮT'):'INT3: ĐANG CHO PHÉP';i3.className=ho&&!hu?'on':'off';i3.disabled=!S.can_fix;i3.title=ho?'INT3 (enp1s0, mạng qua Host) tự tắt từ lúc mở máy. Chỉ dùng iPhone / USB Wi-Fi. Bấm để cho bật lại.':'INT3 (enp1s0, mạng qua Host) được phép bật. Bấm để tắt và giữ tắt.';i3.onclick=()=>{if(!ho||confirm('Bật lại INT3 (enp1s0)?\n\n• Máy có thể ra mạng qua Host khi mất iPhone / USB Wi-Fi\n• Lần mở máy sau INT3 sẽ tự bật'))act('toggle_host_off',ho?'Đang bật lại INT3…':'Đang tắt INT3…')};
+if(ho){wv.disabled=true;wv.title='INT3 đang tắt nên không dùng được'}
 const af=$('autofix');af.textContent='Tự sửa: '+(S.autofix?'BẬT':'TẮT');af.className=S.autofix?'on':'off';af.disabled=!S.can_fix;af.onclick=()=>act('toggle_autofix',S.autofix?'Đã tắt tự sửa':'Đã bật tự sửa');
-$('stats').innerHTML=[['Đang ra Internet qua',`${esc(S.active_label||'—')} <span class="mono small">${esc(S.active_dev||'')}</span>`],['IP công cộng',`<span class="mono">${esc(S.public_ip||'—')}</span>`],['SSH ('+esc(S.ssh.dev)+')',`<span class="mono">${esc(S.ssh.ip||'không có IP')}</span> ${S.ssh.ip&&!S.ssh.gw_ok?'<span class="pill warn">Windows không tới được</span>':''}`],['Vị trí',(()=>{const l=S.location||{},lb=l.labels||{};const cur=lb[l.current]||'—';const mode=l.override?'<span class="pill warn">chọn tay</span>':'<span class="pill info">tự động</span>';const b=(v,t)=>`<button style="padding:2px 8px;font-size:12px" ${(v==='auto'&&!l.override)||l.override===v?'class="primary"':''} onclick="act('set_location:${v}','Đã chọn: ${t}')">${t}</button>`;return `<b>${esc(cur)}</b> ${mode}<div class="small" style="margin:3px 0">${esc(l.why||'')}</div>${b('auto','Tự động')} ${b('home',lb.home||'Nhà')} ${b('office',lb.office||'Công ty')}`})()],['Tailscale',(()=>{const i=S.isolation||{},t=S.ts_routes||{};const via=i.ts_dev?'qua <span class="mono">'+esc(i.ts_dev)+'</span>':'<span class="pill warn">bị chặn — không có đường ngoài</span>';const only=(t.only||[]).length?' · chỉ <span class="mono">'+esc(t.only.join(', '))+'</span>'+(t.ok?'':' <span class="pill crit">lệch</span>'):'';return (t.up===false?'<span class="pill na">chưa chạy</span> ':'')+via+only})()],['Cách ly ens37',(S.isolation&&S.isolation.isolated&&S.isolation.isolated.length)?'<span class="pill ok">Bật</span> không đi qua Windows':'<span class="pill warn">Tắt</span> '+(S.isolation&&S.isolation.ext_ok===false?'không có đường ngoài':'')],['Lần kiểm tra cuối',`${esc(S.time.slice(11))} <span class="small">· ${S.tick_ms} ms</span>`]].concat(S.resumed_at?[['VM chạy lại sau tạm dừng',esc(S.resumed_at)]]:[]).map(([k,v])=>`<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+$('stats').innerHTML=[['Đang ra Internet qua',`${esc(S.active_label||'—')} <span class="mono small">${esc(S.active_dev||'')}</span>`],['IP công cộng',`<span class="mono">${esc(S.public_ip||'—')}</span>`],['SSH ('+esc(S.ssh.dev)+')',`<span class="mono">${esc(S.ssh.off?'tắt cùng INT3':S.ssh.ip||'không có IP')}</span> ${S.ssh.ip&&!S.ssh.gw_ok?'<span class="pill warn">Host không tới được</span>':''}`],['Vị trí',(()=>{const l=S.location||{},lb=l.labels||{};const cur=lb[l.current]||'—';const mode=l.override?'<span class="pill warn">chọn tay</span>':'<span class="pill info">tự động</span>';const b=(v,t)=>`<button style="padding:2px 8px;font-size:12px" ${(v==='auto'&&!l.override)||l.override===v?'class="primary"':''} onclick="act('set_location:${v}','Đã chọn: ${t}')">${t}</button>`;return `<b>${esc(cur)}</b> ${mode}<div class="small" style="margin:3px 0">${esc(l.why||'')}</div>${b('auto','Tự động')} ${b('home',lb.home||'Nhà')} ${b('office',lb.office||'Công ty')}`})()],['Tailscale / VPN',(()=>{const i=S.isolation||{},t=S.ts_routes||{},v=S.vpn||{};const ts=v.tailscale||i.ts_backend||'';if(S.allow_wired_vpn){return `<span class="pill warn">Không ZTNA</span> qua <span class="mono">${esc(i.ts_dev||'enp1s0')}</span> <span class="small">(${esc(ts||'đang mở')})</span>`}const n=S.nord||{};if(n.connected){return '<span class="pill ok">NordVPN</span> <span class="small">'+esc(n.where||'')+'</span>'}if(ts==='Stopped'&&!v.auto_paused){return '<span class="pill na">Đang tắt</span>'}if(v.auto_paused||ts==='Stopped'){return '<span class="pill ok">Tự ngắt</span> <span class="small">'+(n.killswitch?'chờ Kill Switch tắt':'chờ USB Wi-Fi / iPhone')+'</span>'}const via=i.ts_dev?'qua <span class="mono">'+esc(i.ts_dev)+'</span>':'<span class="pill warn">bị chặn — không có đường ngoài</span>';const only=(t.only||[]).length?' · chỉ <span class="mono">'+esc(t.only.join(', '))+'</span>'+(t.ok?'':' <span class="pill crit">lệch</span>'):'';return via+only})()],['INT3 · mạng qua Host',S.host_off&&!(S.host_up||[]).length?'<span class="pill ok">Đã tắt</span> <span class="small">chỉ dùng iPhone / USB Wi-Fi</span>':(S.isolation&&S.isolation.isolated&&S.isolation.isolated.length)?'<span class="pill ok">Bật</span> không đi qua Host/ZTNA':'<span class="pill warn">Dự phòng</span> '+(S.isolation&&S.isolation.ext_ok===false?'không có đường ngoài':'')],['Lần kiểm tra cuối',`${esc(S.time.slice(11))} <span class="small">· ${S.tick_ms} ms</span>`]].concat(S.resumed_at?[['VM chạy lại sau tạm dừng',esc(S.resumed_at)]]:[]).map(([k,v])=>`<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+vpnRender();
 const T=S.tasks||[],run=T.filter(t=>t.status==='running');$('taskcard').style.display=T.length?'':'none';
 $('tasks').innerHTML=T.slice(0,showAll?12:3).map(t=>{const st=t.status==='running'?'<span class="spin"></span> <span class="pill info">Đang chạy</span>':t.status==='done'?'<span class="pill ok">✓ Xong</span>':'<span class="pill crit">✗ Chưa được</span>';
 return `<div class="task ${t.status}"><div class="h">${st}<b>${esc(t.name)}</b><span class="small">${esc(t.source)} · ${t.start}${t.end?' → '+t.end:''}</span></div>${t.steps.length?'<ol class="steps">'+t.steps.map(s=>`<li><span class="mono">${s.t}</span> ${esc(s.msg)}</li>`).join('')+'</ol>':''}${t.result?`<div class="res"><b>Kết quả:</b> ${esc(t.result)}</div>`:''}</div>`}).join('')+(T.length>3?`<button class="more" onclick="showAll=!showAll;render()">${showAll?'Thu gọn':'Xem thêm '+(T.length-3)+' tác vụ'}</button>`:'');
@@ -2084,6 +2727,11 @@ def make_handler(mon):
                 snap["tasks"] = [dict(t, steps=list(t["steps"])) for t in list(TASKS)[:12]]
                 snap["events"] = list(EVENTS)[:60]
                 snap["autofix"] = bool(mon.fixes and mon.cfg.get("autofix", True))
+                snap["allow_wired_vpn"] = bool(mon.allow_internal_vpn)
+                snap["vpn"] = dict(mon.vpn_state)
+                snap["nord"] = dict(mon.nord)
+                snap["vpn_switching"] = mon.vpn_switching
+                snap["host_off"] = mon.host_off()
                 return self._send(200, json.dumps(snap, ensure_ascii=False))
             self._send(404, '{"ok":false}')
 
@@ -2143,6 +2791,8 @@ def main():
             sys.exit(1)
         mon = Monitor(cfg, fixes=True)
         event(f"netmon khởi động, web: http://{cfg['listen']}:{cfg['port']}", "info")
+        threading.Thread(target=mon.host_off_boot, daemon=True).start()
+        threading.Thread(target=mon.watch_links, daemon=True).start()
         threading.Thread(target=mon.loop, daemon=True).start()
         srv = ThreadingHTTPServer((cfg["listen"], cfg["port"]), make_handler(mon))
         srv.serve_forever()

@@ -80,6 +80,7 @@
     "internal": [
       "ens37"
     ],
+    "host_off": true,
     "fallback_internal": true,
     "tailscale_external_only": false,
     "ts_guard": "nft",
