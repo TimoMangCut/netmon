@@ -31,6 +31,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 CONFIG_PATH = os.environ.get("NETMON_CONFIG", "/etc/netmon/config.json")
 TSGUARD_TABLE = "netmon_tsguard"
 TSGUARD_FILE = "/etc/netmon/tsguard.nft"  # cung duoc netmon-tsguard.service nap luc boot (truoc tailscaled)
+# Khoa cung INT3: nam ngoai netmon, tu nap luc boot TRUOC khi co mang -> netmon chet thi van khoa
+INT3_NFT = "/etc/netmon/int3.nft"
+INT3_NFT_L2 = "/etc/netmon/int3-l2.nft"
+INT3_NM = "/etc/NetworkManager/conf.d/95-netmon-int3.conf"
+INT3_UNIT = "/etc/systemd/system/netmon-int3.service"
 VPN_PAUSED_FILE = "/etc/netmon/vpn_paused.json"  # luu VPN bi netmon tu ngat de tu ket noi lai khi co Wi-Fi/iPhone
 
 DEFAULT_CONFIG = {
@@ -256,6 +261,40 @@ def nm_devices():
     return res
 
 
+def link_is_up(dev):
+    """Card co dang duoc mo (IFF_UP) khong, ke ca khi khong co IP."""
+    try:
+        with open(f"/sys/class/net/{dev}/flags") as f:
+            return bool(int(f.read(), 16) & 1)
+    except (OSError, ValueError):
+        return False
+
+
+def int3_files(names):
+    """Noi dung cac file khoa INT3: tuong lua 2 tang, NetworkManager bo qua card, dich vu nap luc boot."""
+    devs = ", ".join(f'"{n}"' for n in names)
+    chain = "\tchain {} {{\n\t\ttype filter hook {} priority -400; policy {};\n{}\t}}\n"
+    out, inp = f"\t\toifname {{ {devs} }} counter drop\n", f"\t\tiifname {{ {devs} }} counter drop\n"
+    head = "table {0} netmon_int3\ndelete table {0} netmon_int3\ntable {0} netmon_int3 {{\n"
+    return {
+        INT3_NFT: head.format("inet") + chain.format("gui", "output", "accept", out)
+        + chain.format("chuyen", "forward", "accept", out + inp) + chain.format("nhan", "input", "accept", inp) + "}\n",
+        # tang thap: chan ca ARP, DHCP va goi tho khong qua tang IP
+        INT3_NFT_L2: head.format("netdev")
+        + chain.format("gui", f"egress devices = {{ {devs} }}", "drop", "\t\tcounter\n")
+        + chain.format("nhan", f"ingress devices = {{ {devs} }}", "drop", "\t\tcounter\n") + "}\n",
+        INT3_NM: "# netmon: INT3 bi khoa\n[device-netmon-int3]\nmatch-device="
+        + ",".join(f"interface-name:{n}" for n in names) + "\nmanaged=0\n",
+        INT3_UNIT: "[Unit]\nDescription=netmon - khoa cung INT3 (mang qua Host), truoc khi co mang\n"
+        "DefaultDependencies=no\nAfter=local-fs.target systemd-modules-load.service\n"
+        "Wants=network-pre.target\nBefore=network-pre.target NetworkManager.service\n\n"
+        f"[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/sbin/nft -f {INT3_NFT}\n"
+        f"ExecStart=-/usr/sbin/nft -f {INT3_NFT_L2}\n"
+        + "".join(f"ExecStart=-/usr/sbin/ip link set dev {n} down\n" for n in names)
+        + "\n[Install]\nWantedBy=sysinit.target\n",
+    }
+
+
 def default_routes():
     rc, out = run(["ip", "-4", "route", "show", "default"], 4)
     res = {}
@@ -467,6 +506,7 @@ class Monitor:
         self.hist = {k: deque(maxlen=40) for k in cfg["links"]}
         self.iso_last = {}      # dev -> thoi diem thao tac cach ly/khoi phuc gan nhat
         self.iso_last_mode = {} # dev -> "iso" | "fb" de dao chieu ngay khong bi cho cooldown 30s
+        self.int3_bad = []      # cho con ho cua khoa INT3
         self.dns_try = {}       # card -> {"n": so lan da dat DNS nhanh, "t": lan gan nhat}
         self.ts_sig = {}        # chu ky bang route Tailscale da dong bo
         self.loc = {"current": None, "detected": None, "candidate": None, "count": 0, "why": ""}
@@ -1076,6 +1116,90 @@ class Monitor:
         keys = [k for k in self.cfg.get("isolation", {}).get("internal", []) if k in self.cfg["links"]]
         return [(k, d) for k, d in ((k, find_dev(self.cfg["links"][k]["match"])) for k in keys) if d]
 
+    def host_names(self):
+        """Ten card can khoa, ke ca luc card tam bien mat."""
+        keys = [k for k in self.cfg.get("isolation", {}).get("internal", []) if k in self.cfg["links"]]
+        fixed = {m for m in (self.cfg["links"][k]["match"] for k in keys) if not set(m) & set("*?[")}
+        names = fixed | {d for _, d in self.host_devs()}
+        return sorted(n for n in names if re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", n))
+
+    def int3_lock(self):
+        """Khoa cung INT3 va tu va lai neu bi go. Goi khi dang giu host_lock. Ghi cac cho con ho vao int3_bad."""
+        names, bad, changed = self.host_names(), [], False
+        if not names:
+            self.int3_bad = []
+            return
+        for path, text in int3_files(names).items():
+            try:
+                with open(path) as f:
+                    if f.read() == text:
+                        continue
+            except OSError:
+                pass
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as f:
+                    f.write(text)
+                changed = True
+            except OSError as e:
+                bad.append(f"không ghi được {path}: {e.strerror}")
+        if changed:
+            run(["systemctl", "daemon-reload"], 20)
+            run(["nmcli", "general", "reload", "conf"], 10)
+        if changed or not getattr(self, "int3_unit_ok", False):
+            rc, out = run(["systemctl", "enable", os.path.basename(INT3_UNIT)], 20)
+            self.int3_unit_ok = rc == 0
+            if rc != 0:
+                bad.append("dịch vụ khoá lúc mở máy chưa bật được")
+        for fam, path, label in (("inet", INT3_NFT, "tường lửa"), ("netdev", INT3_NFT_L2, "tường lửa tầng thấp")):
+            def loaded():
+                rc, out = run(["nft", "list", "table", fam, "netmon_int3"], 5)
+                return rc == 0 and out.count("drop") >= 2 and all(f'"{n}"' in out for n in names)
+            if fam == "netdev" and not self.host_devs():
+                continue  # card dang khong co trong may; nhan cu khong nap duoc luat cho card vang mat
+            if changed or not loaded():
+                run(["nft", "-f", path], 8)
+                if not loaded():
+                    bad.append(f"{label} chưa nạp được")
+                elif not changed:
+                    event(f"[INT3] {label} khoá INT3 bị gỡ → đã nạp lại", "warn")
+        nmd = nm_devices()
+        for _, dev in self.host_devs():
+            if (nmd.get(dev) or {}).get("state") not in (None, "unmanaged"):
+                run(["nmcli", "device", "set", dev, "managed", "no"], 8)
+            if ip4(dev):  # card khong con do NetworkManager quan nen phai tu xoa IP
+                run(["ip", "addr", "flush", "dev", dev], 5)
+            if link_is_up(dev):
+                run(["ip", "link", "set", "dev", dev, "down"], 5)
+                if link_is_up(dev):
+                    bad.append(f"{dev} chưa đóng được")
+                elif not changed:
+                    event(f"[INT3] {dev} bị mở lại → đã đóng", "warn")
+        if changed and not bad:
+            event(f"[INT3] Đã khoá cứng {', '.join(names)}: đóng card, tường lửa chặn 2 tầng, tự khoá từ lúc mở máy", "info")
+        elif bad and bad != self.int3_bad:
+            event(f"[INT3] Khoá CHƯA đủ: {'; '.join(bad)}", "warn")
+        self.int3_bad = bad
+
+    def int3_unlock(self):
+        """Go khoa (chi khi nguoi dung bam cho INT3 chay lai). Goi khi dang giu host_lock."""
+        run(["systemctl", "disable", os.path.basename(INT3_UNIT)], 20)
+        for path in (INT3_NFT, INT3_NFT_L2, INT3_NM, INT3_UNIT):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        run(["systemctl", "daemon-reload"], 20)
+        run(["nmcli", "general", "reload", "conf"], 10)
+        for fam in ("inet", "netdev"):
+            run(["nft", "delete", "table", fam, "netmon_int3"], 5)
+        for _, dev in self.host_devs():
+            run(["ip", "link", "set", "dev", dev, "up"], 5)
+            run(["nmcli", "device", "set", dev, "managed", "yes"], 8)
+        self.int3_bad, self.int3_unit_ok = [], False
+        event("[INT3] Đã gỡ khoá", "warn")
+        time.sleep(2)
+
     def host_autoconnect(self, on):
         """Ghi vao profile de lan mo may sau NetworkManager khong tu bat INT3 (truoc ca khi netmon chay)."""
         want = "yes" if on else "no"
@@ -1097,7 +1221,7 @@ class Monitor:
             nmd, addrs = nm_devices(), ip4_all()
             for _, dev in self.host_devs():
                 st = (nmd.get(dev) or {}).get("state") or ""
-                if not addrs.get(dev) and not st.startswith("connect"):
+                if st == "unmanaged" or (not addrs.get(dev) and not st.startswith("connect")):
                     continue
                 run(["nmcli", "device", "set", dev, "autoconnect", "no"], 8)
                 rc, out = run(["nmcli", "device", "disconnect", dev], 20)
@@ -1106,6 +1230,7 @@ class Monitor:
                 elif time.monotonic() - self.host_err > 60 or not self.host_err:
                     self.host_err = time.monotonic()
                     event(f"[INT3] CHƯA tắt được {dev}: {out.strip()[:120]}", "warn")
+            self.int3_lock()
 
     def host_off_boot(self):
         """Luc mo may: canh INT3 moi giay trong 30 giay dau, khong cho vong kiem tra 15 giay."""
@@ -1125,6 +1250,10 @@ class Monitor:
             self.host_autoconnect(False)  # lan dau co the qua som, NetworkManager chua san sang
 
     def host_back_on(self):
+        with self.host_lock:
+            if self.host_off():
+                return False, "Đã có lệnh tắt INT3, bỏ qua"
+            self.int3_unlock()
         self.host_autoconnect(True)
         devs, ok = self.host_devs(), True
         for _, dev in devs:
@@ -1766,6 +1895,8 @@ class Monitor:
             p13 = []
             if self.host_off() and host_up:
                 p13.append(f"INT3 ({', '.join(host_up)}) vẫn đang bật dù đã đặt tắt")
+            if self.host_off() and self.int3_bad:
+                p13.append("khoá INT3 chưa đủ: " + "; ".join(self.int3_bad))
             elif iso_res["ext_ok"] and not iso_res["isolated"] and not int3_off:
                 p13.append("có đường ngoài nhưng ens37 chưa được cách ly")
             if iso_res["dns_leak"]:
@@ -1785,7 +1916,7 @@ class Monitor:
                 ts_txt = f"Tailscale ra Internet qua {iso_res['ts_dev']}"
             else:
                 ts_txt = "Tailscale bị chặn (không có đường ngoài)"
-            mode = f"INT3 ({', '.join(host_devs) or 'không có card'}) đã tắt" if int3_off else \
+            mode = f"INT3 ({', '.join(host_devs) or 'không có card'}) đã {'khoá cứng' if self.fixes and not self.int3_bad else 'tắt'}" if int3_off else \
                 ("đang cách ly " + ", ".join(iso_res["isolated"])) if iso_res["isolated"] else \
                 ("không có đường ngoài → enp1s0 làm dự phòng mạng thường" if not iso_res["ext_ok"] else "chưa cách ly")
             if p13:
@@ -2312,6 +2443,7 @@ class Monitor:
             "events": list(EVENTS)[:60],
             "ssh": {"dev": s["dev"], "ip": s_ip, "alt": alt, "gw_ok": gw_ok, "off": ssh_off},
             "host_off": self.host_off(), "host_up": host_up,
+            "host_locked": self.host_off() and not host_up and not self.int3_bad,
             "interval": cfg.get("interval", 15),
             "tick_ms": int((time.time() - now) * 1000),
             "epoch": time.time(),
@@ -2609,7 +2741,9 @@ class Monitor:
                     self.host_autoconnect(False)
                     self.enforce_host_off()
                     up = [d for _, d in self.host_devs() if ip4(d)]
-                    return not up, f"INT3 vẫn còn bật: {', '.join(up)}" if up else "INT3 đã tắt, mở máy lại cũng không tự bật"
+                    if up or self.int3_bad:
+                        return False, "INT3 chưa khoá hết: " + "; ".join([f"{u} còn IP" for u in up] + self.int3_bad)
+                    return True, "INT3 đã khoá cứng, mở máy lại vẫn khoá"
                 run_task("Tắt INT3", "bấm tay", off_job, lambda ok: self.kick.set())
                 return True, "Đang tắt INT3"
             event("[INT3] TẮT tự động tắt INT3", "warn")
@@ -2779,10 +2913,10 @@ function status(l){if(l.health==='off')return['info','Đã tắt · không dùng
 function render(){if(!S)return;const ov={ok:'Ổn định',warn:'Cảnh báo',crit:'Lỗi nghiêm trọng'}[S.overall];
 $('dot').className='dot '+S.overall;$('overall').className='pill '+S.overall;$('overall').textContent=ov;document.title=(S.overall==='ok'?'✓ ':'⚠ ')+'Net Monitor';
 const wv=$('wiredvpn');const aw=!!S.allow_wired_vpn;wv.textContent=aw?'VPN qua enp1s0: BẬT (Không ZTNA)':'VPN qua enp1s0: TẮT';wv.className=aw?'off':'on';wv.disabled=!S.can_fix;wv.title=aw?'Đang cho phép Tailscale/VPN đi qua Wired enp1s0 (không auto-disconnect). Tự tắt lại sau mỗi lần reboot VM.':'Mặc định an toàn: Tailscale/VPN chỉ đi qua USB Wi-Fi hoặc iPhone; mất cả 2 sẽ tự ngắt ngay. Bấm để cho phép đi qua enp1s0 khi Host không bật ZTNA.';wv.onclick=()=>act('toggle_wired_vpn',aw?'Đang tắt VPN qua enp1s0…':'Đang bật VPN qua enp1s0…');
-const i3=$('int3'),ho=!!S.host_off,hu=(S.host_up||[]).length>0;i3.textContent=ho?(hu?'INT3: đang tắt…':'INT3: ĐÃ TẮT'):'INT3: ĐANG CHO PHÉP';i3.className=ho&&!hu?'on':'off';i3.disabled=!S.can_fix;i3.title=ho?'INT3 (enp1s0, mạng qua Host) tự tắt từ lúc mở máy. Chỉ dùng iPhone / USB Wi-Fi. Bấm để cho bật lại.':'INT3 (enp1s0, mạng qua Host) được phép bật. Bấm để tắt và giữ tắt.';i3.onclick=()=>{if(!ho||confirm('Bật lại INT3 (enp1s0)?\n\n• Máy có thể ra mạng qua Host khi mất iPhone / USB Wi-Fi\n• Lần mở máy sau INT3 sẽ tự bật'))act('toggle_host_off',ho?'Đang bật lại INT3…':'Đang tắt INT3…')};
+const i3=$('int3'),ho=!!S.host_off,hu=(S.host_up||[]).length>0;i3.textContent=ho?(hu?'INT3: đang tắt…':S.host_locked?'INT3: ĐÃ KHOÁ':'INT3: ĐÃ TẮT'):'INT3: ĐANG CHO PHÉP';i3.className=ho&&!hu?'on':'off';i3.disabled=!S.can_fix;i3.title=ho?'INT3 (enp1s0, mạng qua Host) bị khoá cứng từ lúc mở máy, Netmon có chết thì vẫn khoá. Chỉ dùng iPhone / USB Wi-Fi. Bấm để gỡ khoá.':'INT3 (enp1s0, mạng qua Host) được phép bật. Bấm để tắt và giữ tắt.';i3.onclick=()=>{if(!ho||confirm('GỠ KHOÁ và bật lại INT3 (enp1s0)?\n\n• Máy có thể ra mạng qua Host khi mất iPhone / USB Wi-Fi\n• Lần mở máy sau INT3 sẽ tự bật'))act('toggle_host_off',ho?'Đang bật lại INT3…':'Đang tắt INT3…')};
 if(ho){wv.disabled=true;wv.title='INT3 đang tắt nên không dùng được'}
 const af=$('autofix');af.textContent='Tự sửa: '+(S.autofix?'BẬT':'TẮT');af.className=S.autofix?'on':'off';af.disabled=!S.can_fix;af.onclick=()=>act('toggle_autofix',S.autofix?'Đã tắt tự sửa':'Đã bật tự sửa');
-$('stats').innerHTML=[['Đang ra Internet qua',`${esc(S.active_label||'—')} <span class="mono small">${esc(S.active_dev||'')}</span>`],['IP công cộng',`<span class="mono">${esc(S.public_ip||'—')}</span>`],['SSH ('+esc(S.ssh.dev)+')',`<span class="mono">${esc(S.ssh.off?'tắt cùng INT3':S.ssh.ip||'không có IP')}</span> ${S.ssh.ip&&!S.ssh.gw_ok?'<span class="pill warn">Host không tới được</span>':''}`],['Vị trí',(()=>{const l=S.location||{},lb=l.labels||{};const cur=lb[l.current]||'—';const mode=l.override?'<span class="pill warn">chọn tay</span>':'<span class="pill info">tự động</span>';const b=(v,t)=>`<button style="padding:2px 8px;font-size:12px" ${(v==='auto'&&!l.override)||l.override===v?'class="primary"':''} onclick="act('set_location:${v}','Đã chọn: ${t}')">${t}</button>`;return `<b>${esc(cur)}</b> ${mode}<div class="small" style="margin:3px 0">${esc(l.why||'')}</div>${b('auto','Tự động')} ${b('home',lb.home||'Nhà')} ${b('office',lb.office||'Công ty')}`})()],['Tailscale / VPN',(()=>{const i=S.isolation||{},t=S.ts_routes||{},v=S.vpn||{};const ts=v.tailscale||i.ts_backend||'';if(S.allow_wired_vpn){return `<span class="pill warn">Không ZTNA</span> qua <span class="mono">${esc(i.ts_dev||'enp1s0')}</span> <span class="small">(${esc(ts||'đang mở')})</span>`}const n=S.nord||{};if(n.connected){return '<span class="pill ok">NordVPN</span> <span class="small">'+esc(n.where||'')+'</span>'}if(ts==='Stopped'&&!v.auto_paused){return '<span class="pill na">Đang tắt</span>'}if(v.auto_paused||ts==='Stopped'){return '<span class="pill ok">Tự ngắt</span> <span class="small">'+(n.killswitch?'chờ Kill Switch tắt':'chờ USB Wi-Fi / iPhone')+'</span>'}const via=i.ts_dev?'qua <span class="mono">'+esc(i.ts_dev)+'</span>':'<span class="pill warn">bị chặn — không có đường ngoài</span>';const only=(t.only||[]).length?' · chỉ <span class="mono">'+esc(t.only.join(', '))+'</span>'+(t.ok?'':' <span class="pill crit">lệch</span>'):'';return via+only})()],['INT3 · mạng qua Host',S.host_off&&!(S.host_up||[]).length?'<span class="pill ok">Đã tắt</span> <span class="small">chỉ dùng iPhone / USB Wi-Fi</span>':(S.isolation&&S.isolation.isolated&&S.isolation.isolated.length)?'<span class="pill ok">Bật</span> không đi qua Host/ZTNA':'<span class="pill warn">Dự phòng</span> '+(S.isolation&&S.isolation.ext_ok===false?'không có đường ngoài':'')],['Lần kiểm tra cuối',`${esc(S.time.slice(11))} <span class="small">· ${S.tick_ms} ms</span>`]].concat(S.resumed_at?[['VM chạy lại sau tạm dừng',esc(S.resumed_at)]]:[]).map(([k,v])=>`<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+$('stats').innerHTML=[['Đang ra Internet qua',`${esc(S.active_label||'—')} <span class="mono small">${esc(S.active_dev||'')}</span>`],['IP công cộng',`<span class="mono">${esc(S.public_ip||'—')}</span>`],['SSH ('+esc(S.ssh.dev)+')',`<span class="mono">${esc(S.ssh.off?'tắt cùng INT3':S.ssh.ip||'không có IP')}</span> ${S.ssh.ip&&!S.ssh.gw_ok?'<span class="pill warn">Host không tới được</span>':''}`],['Vị trí',(()=>{const l=S.location||{},lb=l.labels||{};const cur=lb[l.current]||'—';const mode=l.override?'<span class="pill warn">chọn tay</span>':'<span class="pill info">tự động</span>';const b=(v,t)=>`<button style="padding:2px 8px;font-size:12px" ${(v==='auto'&&!l.override)||l.override===v?'class="primary"':''} onclick="act('set_location:${v}','Đã chọn: ${t}')">${t}</button>`;return `<b>${esc(cur)}</b> ${mode}<div class="small" style="margin:3px 0">${esc(l.why||'')}</div>${b('auto','Tự động')} ${b('home',lb.home||'Nhà')} ${b('office',lb.office||'Công ty')}`})()],['Tailscale / VPN',(()=>{const i=S.isolation||{},t=S.ts_routes||{},v=S.vpn||{};const ts=v.tailscale||i.ts_backend||'';if(S.allow_wired_vpn){return `<span class="pill warn">Không ZTNA</span> qua <span class="mono">${esc(i.ts_dev||'enp1s0')}</span> <span class="small">(${esc(ts||'đang mở')})</span>`}const n=S.nord||{};if(n.connected){return '<span class="pill ok">NordVPN</span> <span class="small">'+esc(n.where||'')+'</span>'}if(ts==='Stopped'&&!v.auto_paused){return '<span class="pill na">Đang tắt</span>'}if(v.auto_paused||ts==='Stopped'){return '<span class="pill ok">Tự ngắt</span> <span class="small">'+(n.killswitch?'chờ Kill Switch tắt':'chờ USB Wi-Fi / iPhone')+'</span>'}const via=i.ts_dev?'qua <span class="mono">'+esc(i.ts_dev)+'</span>':'<span class="pill warn">bị chặn — không có đường ngoài</span>';const only=(t.only||[]).length?' · chỉ <span class="mono">'+esc(t.only.join(', '))+'</span>'+(t.ok?'':' <span class="pill crit">lệch</span>'):'';return via+only})()],['INT3 · mạng qua Host',S.host_off&&!(S.host_up||[]).length?'<span class="pill ok">'+(S.host_locked?'Đã khoá':'Đã tắt')+'</span> <span class="small">chỉ dùng iPhone / USB Wi-Fi</span>':(S.isolation&&S.isolation.isolated&&S.isolation.isolated.length)?'<span class="pill ok">Bật</span> không đi qua Host/ZTNA':'<span class="pill warn">Dự phòng</span> '+(S.isolation&&S.isolation.ext_ok===false?'không có đường ngoài':'')],['Lần kiểm tra cuối',`${esc(S.time.slice(11))} <span class="small">· ${S.tick_ms} ms</span>`]].concat(S.resumed_at?[['VM chạy lại sau tạm dừng',esc(S.resumed_at)]]:[]).map(([k,v])=>`<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
 vpnRender();
 const T=S.tasks||[],run=T.filter(t=>t.status==='running');$('taskcard').style.display=T.length?'':'none';
 $('tasks').innerHTML=T.slice(0,showAll?12:3).map(t=>{const st=t.status==='running'?'<span class="spin"></span> <span class="pill info">Đang chạy</span>':t.status==='done'?'<span class="pill ok">✓ Xong</span>':'<span class="pill crit">✗ Chưa được</span>';

@@ -19,13 +19,15 @@ Sau đó chỉnh sửa `/etc/netmon/config.json` theo môi trường của bạn
 - Web UI: `http://127.0.0.1:666`
 - CLI nhanh: `netmon status`, `netmon check`, `netmon priority iphone,wifi,ens37`, hoặc `python3 show_status.py`.
 
-## INT3: tắt mạng qua Host
+## INT3: khoá cứng mạng qua Host
 
-> **Mặc định BẬT.** Cài xong, netmon tắt mọi card trong `isolation.internal`. Nếu bạn đang SSH qua card đó thì sẽ mất kết nối. Muốn giữ card, đặt `"host_off": false` trong `/etc/netmon/config.json` **trước khi** khởi động netmon.
+> **Mặc định BẬT.** Cài xong, netmon khoá cứng mọi card trong `isolation.internal`. Nếu bạn đang SSH qua card đó thì sẽ mất kết nối. Muốn giữ card, đặt `"host_off": false` trong `/etc/netmon/config.json` **trước khi** khởi động netmon.
 
-- Card bị tắt ngay khi mở máy và giữ tắt, kể cả khi "Tự sửa" đang tắt.
+- Card bị đóng (`ip link down`), NetworkManager bỏ qua, và nftables chặn hai tầng cả vào lẫn ra (`inet` + `netdev`, gồm ARP, DHCP, Docker).
+- `netmon-int3.service` tự khoá lúc mở máy, trước khi có mạng, không cần netmon chạy. Netmon canh thêm và khoá lại nếu bị gỡ, kể cả khi "Tự sửa" đang tắt.
 - Chỉ iPhone / USB Wi-Fi được ra mạng. Mất cả hai thì máy mất mạng, INT3 không làm dự phòng.
-- Netmon đặt `connection.autoconnect no` cho profile của card. Trước khi gỡ netmon, bấm nút **INT3** trên web (hoặc `netmon action toggle_host_off`) để trả lại.
+- Muốn mở lại, hoặc trước khi gỡ netmon: bấm nút **INT3** trên web (hoặc `netmon action toggle_host_off`) để gỡ khoá. Chỉ xoá netmon thì card vẫn bị khoá.
+- Tầng `netdev` chiều ra cần kernel 5.16 trở lên. Root trong VM vẫn gỡ khoá được; muốn chắc tuyệt đối thì gỡ card trong cài đặt VM trên máy Host.
 
 ## Chuyển Tailscale / NordVPN / mạng bình thường
 
