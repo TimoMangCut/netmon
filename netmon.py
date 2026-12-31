@@ -304,6 +304,28 @@ def nord_fw_active():
     return _nord_fw["on"]
 
 
+def link_dns(dev):
+    """DNS dang chay that tren card. None = khong doc duoc. ('resolvectl status' xuong dong khi danh sach dai)"""
+    rc, out = run(["resolvectl", "dns", dev], 5)
+    m = re.search(r"^Link \d+ \([^)]*\):(.*)$", out, re.M)
+    if rc != 0 or not m:
+        return None
+    return [x.split("#")[0] for x in m.group(1).split()]
+
+
+def dns_now(dev):
+    """Nhu link_dns, nhung card du phong thi hoi NetworkManager: no chi day DNS xuong resolved cho duong chinh,
+    nen card du phong de trong la binh thuong (DNS se co ngay khi card thanh duong chinh)."""
+    live = link_dns(dev)
+    if live != []:
+        return live
+    routes = default_routes()
+    if not routes or min(routes, key=lambda d: routes[d]["metric"]) == dev:
+        return live
+    rc, out = run(["nmcli", "-g", "IP4.DNS,IP6.DNS", "device", "show", dev], 6)
+    return [x for x in re.split(r"[\s|]+", out.replace("\\:", ":")) if x] if rc == 0 else None
+
+
 def nord_cli(*args, timeout=8):
     return run(["env", "HOME=/root", "nordvpn", *args], timeout)
 
@@ -445,7 +467,7 @@ class Monitor:
         self.hist = {k: deque(maxlen=40) for k in cfg["links"]}
         self.iso_last = {}      # dev -> thoi diem thao tac cach ly/khoi phuc gan nhat
         self.iso_last_mode = {} # dev -> "iso" | "fb" de dao chieu ngay khong bi cho cooldown 30s
-        self.dns_last = {}      # dev -> thoi diem ap DNS nhanh gan nhat
+        self.dns_try = {}       # card -> {"n": so lan da dat DNS nhanh, "t": lan gan nhat}
         self.ts_sig = {}        # chu ky bang route Tailscale da dong bo
         self.loc = {"current": None, "detected": None, "candidate": None, "count": 0, "why": ""}
         self.allow_internal_vpn = False  # chi luu trong RAM -> tu reset ve TAT moi khi reboot VM
@@ -599,27 +621,42 @@ class Monitor:
             ignore_auto = bool(lc.get("ignore_auto_dns", False))
             dev = lk.get("dev")
             if not dev or not lk.get("ip4"):
+                self.dns_try.pop(key, None)  # rut ra cam lai -> tinh lai tu dau
                 continue
-            rc, out = run(["resolvectl", "status", dev], 5)
-            cur = []
-            if rc == 0:
-                m = re.search(r"^\s*DNS Servers?:\s*(.+)", out, re.M)
-                if m:
-                    cur = m.group(1).split()
-            ok_live = (set(cur) == set(want)) if ignore_auto else set(want).issubset(set(cur))
-            cool = force or (now - self.dns_last.get(dev, 0) > 30)
-            if (not ok_live or force) and self.fixes and cool:
+            cur = dns_now(dev)
+            if cur is None:
+                continue
+            good = lambda have: set(have) == set(want) if ignore_auto else set(want) <= set(have)
+            tr = self.dns_try.get(key, {"n": 0, "t": 0.0})
+            age = now - tr["t"]
+            if good(cur) and not force:
+                if age > 900:
+                    self.dns_try.pop(key, None)
+                continue
+            # 3 lan dau cach 30 giay, sau do 15 phut/lan: khong lap mai mot lenh khong an thua
+            if not self.fixes or not (force or age > (30 if tr["n"] < 3 else 900)):
+                continue
+            n = tr["n"] + 1
+            self.dns_try[key] = {"n": n, "t": now}
+            if n == 1 or nord_fw_active():
                 nm_args = ["ipv4.dns", ",".join(want)]
                 if ignore_auto:
                     nm_args += ["ipv4.ignore-auto-dns", "yes", "ipv6.ignore-auto-dns", "yes", "ipv6.dns", ""]
-                for prof in self.profiles(key):
-                    run(["nmcli", "connection", "modify", prof, *nm_args], 10)
-                rc2, out2 = run(["nmcli", "device", "modify", dev, *nm_args], 15)
-                self.dns_last[dev] = now
-                event(f"[DNS] Đặt DNS nhanh cho {lk['label']} ({dev}): {', '.join(want)}"
-                      + (" (bỏ auto-DNS)" if ignore_auto else "")
-                      + ("" if rc2 == 0 else f" — lỗi: {out2.strip()[:100]}"),
-                      "info" if rc2 == 0 else "warn")
+                if n == 1:
+                    for prof in self.profiles(key):
+                        run(["nmcli", "connection", "modify", prof, *nm_args], 10)
+                rc, out = run(["nmcli", "device", "modify", dev, *nm_args], 15)
+            else:  # NetworkManager khong an -> dat thang vao systemd-resolved
+                rc, out = run(["resolvectl", "dns", dev, *want], 8)
+            time.sleep(1)
+            live = dns_now(dev)
+            name = f"{lk['label']} ({dev})"
+            if live is not None and good(live):
+                event(f"[DNS] Đặt DNS nhanh cho {name}: {', '.join(want)}" + (" (bỏ auto-DNS)" if ignore_auto else ""), "info")
+            else:
+                event(f"[DNS] Chưa đặt được DNS nhanh cho {name}, lần {n}; đang là: {', '.join(live or []) or 'trống'}"
+                      + (f" — lỗi: {out.strip()[:100]}" if rc != 0 else "")
+                      + ("; từ giờ 15 phút mới thử lại" if n == 3 else ""), "warn")
 
     # -- quan ly trang thai tu ngat / tu ket noi lai Tailscale & VPN
     def _load_vpn_paused(self):
@@ -2441,7 +2478,7 @@ class Monitor:
             # Ap tay: mo "cua so ep" de tick ke tiep ap HET phan dang loi
             # (DNS duong ngoai + cach ly ens37 cho I13 + route/luat Tailscale cho I14) du autofix TAT.
             # Chi dinh tuyen/ip-rule/metric/DNS — KHONG dung USB/driver card.
-            self.dns_last.clear()
+            self.dns_try.clear()
             self.iso_last.clear()
             self.force_fix_until = time.monotonic() + 30
             self.kick.set()
