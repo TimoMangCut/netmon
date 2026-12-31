@@ -9,6 +9,7 @@ Chay:  netmon serve            (daemon + web http://127.0.0.1:666, can root)
        netmon action fix_wifi
        netmon action toggle_host_off   (tu tat INT3 / cho bat lai)
        netmon action vpn_tailscale | vpn_nordvpn   (chuyen qua lai, hai ben khong chay cung luc)
+       netmon action vpn_off           (tat ca hai, dung mang binh thuong)
 Chi dung thu vien chuan cua Python 3.
 """
 import fnmatch
@@ -869,6 +870,12 @@ class Monitor:
         except Exception:
             return False
 
+    def _ts_is_off(self):
+        st = self._ts_backend_state()
+        if st is None:  # khong hoi duoc tailscaled: chi coi la tat khi card khong con IP
+            return not ip4("tailscale0")
+        return st in ("Stopped", "NeedsLogin")
+
     def _ts_has_key(self):
         rc, out = run(["tailscale", "status", "--json"], 5)
         try:
@@ -887,7 +894,11 @@ class Monitor:
     def _ts_link(self, up):
         if not up:
             rc, out = run(["tailscale", "down"], 12)
-            ok = self._ts_backend_state() == "Stopped"
+            deadline = time.monotonic() + 5
+            ok = self._ts_is_off()
+            while rc == 0 and not ok and time.monotonic() < deadline:
+                time.sleep(0.5)
+                ok = self._ts_is_off()
         else:
             rc, out = run(["tailscale", "up", "--accept-dns=false", "--timeout=20s"], 26)
             ok = False
@@ -901,34 +912,40 @@ class Monitor:
         return ok
 
     def switch_vpn(self, target):
-        """target: 'tailscale' | 'nordvpn'. That bai -> tra lai trang thai truoc khi bam."""
+        """target: 'tailscale' | 'nordvpn' | 'off' (tat ca hai). That bai -> tra lai trang thai truoc khi bam."""
         if not self.vpn_lock.acquire(timeout=90):
             return False, "netmon đang tự ngắt/nối VPN — thử lại sau ít phút"
         self.vpn_switching = True
         try:
             iso = getattr(self, "iso_state", {}) or {}
-            if self.cfg.get("isolation", {}).get("enabled") and not iso.get("ext_ok") and not self.allow_internal_vpn:
+            can_link = (not self.cfg.get("isolation", {}).get("enabled") or bool(iso.get("ext_ok"))
+                        or bool(self.allow_internal_vpn))
+            if not can_link and target != "off":  # tat VPN thi khong can duong ngoai
                 return False, "Chưa đổi gì: không có đường ngoài (USB Wi-Fi / iPhone)"
             prev, ts = nord_info(), self._ts_backend_state()
             if not prev["ok"]:
                 return False, "Chưa đổi gì: không đọc được trạng thái NordVPN"
             # NoState + con khoa = da dang nhap nhung chua ra duoc may chu (thuong do NordVPN tu noi luc mo may) -> van chuyen
-            if ts is None:
+            if ts is None and target != "off":
                 return False, "Chưa đổi gì: dịch vụ Tailscale không chạy"
-            if ts not in ("Running", "Starting", "Stopped") and not (ts == "NoState" and self._ts_has_key()):
+            if target != "off" and ts not in ("Running", "Starting", "Stopped") and not (ts == "NoState" and self._ts_has_key()):
                 return False, f"Chưa đổi gì: Tailscale chưa đăng nhập ({ts}) — cần đăng nhập trước"
             nord_was = prev["connected"] or bool(self.vpn_paused.get("nordvpn"))
             ts_was = ts != "Stopped" or bool(self.vpn_paused.get("tailscale"))
-            ok = self._to_tailscale() if target == "tailscale" else self._to_nordvpn()
+            ok = {"tailscale": self._to_tailscale, "nordvpn": self._to_nordvpn, "off": self._to_off}[target]()
             if ok:
                 self.vpn_paused["tailscale"] = self.vpn_paused["nordvpn"] = False
                 self.vpn_want_resume = False
+                if target == "off":  # khong VPN nao duoc tu noi lai nua
+                    self.vpn_paused["nm_vpns"], self.vpn_paused["systemd_vpns"] = [], []
                 self._save_vpn_paused()
+                if target == "off":
+                    return True, "Đang dùng mạng bình thường (IP thật). Tailscale, NordVPN và Kill Switch đã tắt"
                 return True, ("Đang dùng Tailscale. NordVPN và Kill Switch đã tắt — máy ra Internet bằng IP thật"
                               if target == "tailscale" else
                               "Đang dùng NordVPN, Kill Switch đã bật. Tailscale đã tắt")
             event("[VPN] Chuyển không thành công → trả lại như trước", "warn")
-            return False, self._vpn_restore(target, prev, nord_was, ts_was)
+            return False, self._vpn_restore(target, prev, nord_was, ts_was, can_link)
         finally:
             _nord_fw["t"] = -99.0
             self.public["t"] = 0.0
@@ -948,15 +965,20 @@ class Monitor:
         return (self._ts_link(False) and self._nord_link(True)
                 and self._nord_set("killswitch", True) and self._nord_set("autoconnect", True))
 
-    def _vpn_restore(self, target, prev, nord_was, ts_was):
+    def _to_off(self):
+        # Tailscale tat SAU CUNG: buoc nao truoc do loi thi Tailscale con nguyen, chi can tra lai NordVPN
+        return (self._nord_set("autoconnect", False) and self._nord_link(False)
+                and self._nord_set("killswitch", False) and self._ts_link(False))
+
+    def _vpn_restore(self, target, prev, nord_was, ts_was, can_link=True):
         bad = []
-        if target == "tailscale":
+        if target != "nordvpn":
             if not ts_was and not self._ts_link(False):
                 bad.append("Tailscale chưa ngắt được")
             # Kill Switch truoc, ket noi sau: khong de lo IP that trong luc khoi phuc
             if not self._nord_set("killswitch", prev["killswitch"]):
                 bad.append("Kill Switch CHƯA trả lại được")
-            if nord_was and not self._nord_link(True):
+            if nord_was and not (can_link and self._nord_link(True)):
                 self.vpn_paused["nordvpn"] = True
                 bad.append("NordVPN chưa nối lại được, netmon sẽ tự thử tiếp")
             if not self._nord_set("autoconnect", prev["autoconnect"]):
@@ -972,7 +994,7 @@ class Monitor:
                 self.vpn_paused["tailscale"] = True
                 bad.append("Tailscale chưa bật lại được, netmon sẽ tự thử tiếp")
         self._save_vpn_paused()
-        name = "Tailscale" if target == "tailscale" else "NordVPN"
+        name = {"tailscale": "Tailscale", "nordvpn": "NordVPN", "off": "mạng bình thường"}[target]
         return f"Không chuyển được sang {name}. " + ("Còn vướng: " + "; ".join(bad) if bad else "Đã trả lại như trước")
 
     # -- INT3 (enp1s0): mang mac dinh qua Host. host_off = tat han, chi dung iPhone / USB Wi-Fi
@@ -1685,7 +1707,9 @@ class Monitor:
                 p13.append(f"đường hầm Tailscale đang đi qua {iso_res['ts_dev']} (Host/ZTNA)")
             if iso_res.get("allow_wired_vpn"):
                 ts_txt = (f"Tailscale/VPN qua {iso_res['ts_dev'] or 'enp1s0'} (đang bật chế độ không ZTNA — tự tắt sau reboot)")
-            elif iso_res.get("vpn_auto_paused") or iso_res.get("ts_backend") == "Stopped":
+            elif iso_res.get("ts_backend") == "Stopped" and not iso_res.get("vpn_auto_paused"):
+                ts_txt = "Tailscale đang tắt"
+            elif iso_res.get("vpn_auto_paused"):
                 ts_txt = "Tailscale/VPN đã tự ngắt & chặn trên enp1s0 (tự nối lại khi có USB Wi-Fi / iPhone)"
             elif iso_res["ts_dev"]:
                 ts_txt = f"Tailscale ra Internet qua {iso_res['ts_dev']}"
@@ -2469,6 +2493,7 @@ class Monitor:
             "clear_penalties": ("Bỏ phạt & áp lại metric", reapply),
             "vpn_tailscale": ("Chuyển sang Tailscale", lambda: self.switch_vpn("tailscale")),
             "vpn_nordvpn": ("Chuyển sang NordVPN", lambda: self.switch_vpn("nordvpn")),
+            "vpn_off": ("Chuyển sang mạng bình thường", lambda: self.switch_vpn("off")),
             "dkms_autoinstall": ("Build lại driver (dkms)",
                                  lambda: simple(["dkms", "autoinstall"], "dkms autoinstall", 900)),
         }
@@ -2532,7 +2557,7 @@ class Monitor:
         if not self.fixes:
             return False, "Chế độ chỉ kiểm tra"
         if name.startswith("vpn_") and any(t["status"] == "running" and t["name"] in
-                                           (jobs["vpn_tailscale"][0], jobs["vpn_nordvpn"][0]) for t in TASKS):
+                                           [jobs[k][0] for k in ("vpn_tailscale", "vpn_nordvpn", "vpn_off")] for t in TASKS):
             return False, "Đang chuyển VPN, chờ xong đã"
         if any(t["status"] == "running" and t["name"] == jobs[name][0] for t in TASKS):
             return False, "Tác vụ này đang chạy"
@@ -2646,7 +2671,7 @@ svg.spark{width:150px;height:36px}.lk .btns{display:flex;gap:6px;margin-top:10px
 <header><h1><span class="dot" id="dot"></span>Net Monitor <span class="pill" id="overall">…</span></h1>
 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="small" id="next"></span><button id="int3"></button><button id="wiredvpn"></button><button id="autofix">Tự sửa</button><button onclick="act('recheck','Đang kiểm tra lại')">Kiểm tra lại</button></div></header>
 <div class="card stats" id="stats"></div>
-<div class="card" id="vpncard" style="display:none"><h2>VPN · chỉ dùng một bên mỗi lúc</h2><div class="links" id="vpns"></div><div class="small" id="vpnnote" style="margin-top:8px"></div></div>
+<div class="card" id="vpncard" style="display:none"><h2>VPN · chọn một chế độ</h2><div class="links" id="vpns"></div><div class="small" id="vpnnote" style="margin-top:8px"></div></div>
 <div class="card" id="taskcard" style="display:none"><h2>Tác vụ</h2><div id="tasks"></div></div>
 <div id="incidents"></div>
 <div class="card"><h2>Đường truyền · thứ tự ưu tiên (trái → phải)</h2><div class="links" id="links"></div><div id="prio"></div></div>
@@ -2662,15 +2687,17 @@ function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');cle
 async function load(){try{const r=await fetch('/api/status',{cache:'no-store'});const j=await r.json();if(j&&j.time){S=j;lastOk=Date.now();render()}}catch(e){$('overall').className='pill crit';$('overall').textContent='Mất kết nối tới netmon';$('dot').className='dot crit'}}
 async function post(u,b,msg){try{const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json','X-Netmon':'1'},body:JSON.stringify(b)});const j=await r.json();toast(j.ok?(msg||j.msg):'Lỗi: '+j.msg)}catch(e){toast('Không gửi được lệnh')}setTimeout(load,1200)}
 function act(id,msg){post('/api/action',{name:id},msg||'Đã gửi lệnh')}
-const VPNQ={tailscale:'Chuyển sang Tailscale?\n\n• Kill Switch và NordVPN sẽ TẮT\n• Máy ra Internet bằng IP thật\n• Kết nối đang chạy qua NordVPN có thể bị ngắt',nordvpn:'Chuyển sang NordVPN?\n\n• Tailscale sẽ TẮT, phiên SSH/kết nối qua Tailscale sẽ mất\n• Kill Switch sẽ BẬT'};
+const VPNQ={tailscale:'Chuyển sang Tailscale?\n\n• Kill Switch và NordVPN sẽ TẮT\n• Máy ra Internet bằng IP thật\n• Kết nối đang chạy qua NordVPN có thể bị ngắt',nordvpn:'Chuyển sang NordVPN?\n\n• Tailscale sẽ TẮT, phiên SSH/kết nối qua Tailscale sẽ mất\n• Kill Switch sẽ BẬT',off:'Tắt hết VPN, dùng mạng bình thường?\n\n• Tailscale, NordVPN và Kill Switch sẽ TẮT\n• Máy ra Internet bằng IP thật\n• Phiên SSH/kết nối qua Tailscale hoặc NordVPN sẽ mất\n• Mở máy lại vẫn tắt, cho đến khi bạn chọn lại'};
 function vpnSwitch(k){if(confirm(VPNQ[k]))act('vpn_'+k,'Đang chuyển VPN…')}
 function vpnRender(){const n=S.nord||{},v=S.vpn||{};$('vpncard').style.display=n.ok?'':'none';if(!n.ok)return;
 const tsUp=v.tailscale==='Running',busy=!!S.vpn_switching||(S.tasks||[]).some(t=>t.status==='running'&&t.name.startsWith('Chuyển sang ')),yn=b=>b?'Bật':'Tắt';
-const box=(k,name,on,pill,rows,extra)=>`<div class="lk ${on?'active':''}"><div class="top"><span class="name">${name}</span>${pill}</div><div class="rows">${rows}</div><div class="btns">${extra||''}<button ${on||busy||!S.can_fix?'disabled':'class="primary"'} onclick="vpnSwitch('${k}')">${on?'Đang dùng':busy?'Đang chuyển…':'Dùng '+name}</button></div></div>`;
+const box=(k,name,on,pill,rows,extra,use)=>`<div class="lk ${on?'active':''}"><div class="top"><span class="name">${name}</span>${pill}</div><div class="rows">${rows}</div><div class="btns">${extra||''}<button ${on||busy||!S.can_fix?'disabled':'class="primary"'} onclick="vpnSwitch('${k}')">${on?'Đang dùng':busy?'Đang chuyển…':use||'Dùng '+name}</button></div></div>`;
+const allOff=['Stopped','NeedsLogin','unavailable'].includes(v.tailscale)&&!n.connected&&!n.killswitch&&!n.autoconnect&&!v.auto_paused;
 const tsOn=tsUp&&!n.connected&&!n.killswitch,tsWait=v.auto_paused&&!tsUp&&!(v.paused_vpns||[]).length;
 $('vpns').innerHTML=box('tailscale','Tailscale',tsOn,tsUp?(n.connected||n.killswitch?'<span class="pill warn">Có thể bị NordVPN chặn</span>':'<span class="pill ok">Đang kết nối</span>'):`<span class="pill na">${tsWait?'Tạm ngắt':'Đang tắt'}</span>`,`<span>Trạng thái</span><span class="mono">${esc(v.tailscale||'—')}</span>`,tsOn&&n.autoconnect?`<button ${busy||!S.can_fix?'disabled':'class="primary"'} onclick="act('vpn_tailscale','Đang tắt tự kết nối NordVPN…')">Tắt tự kết nối NordVPN</button>`:'')
-+box('nordvpn','NordVPN',n.connected&&n.killswitch&&!tsUp,n.connected?'<span class="pill ok">Đang kết nối</span>':'<span class="pill na">Đang tắt</span>',`<span>Máy chủ</span><span>${esc(n.connected&&n.where||'—')}</span><span>Kill Switch</span><span>${yn(n.killswitch)}</span><span>Tự động kết nối</span><span>${yn(n.autoconnect)}</span>`);
-$('vpnnote').textContent=!n.connected&&n.killswitch?'Kill Switch đang bật nhưng NordVPN chưa kết nối: máy có thể không ra được Internet.':tsOn&&n.autoconnect?'NordVPN vẫn bật tự động kết nối: khởi động lại máy là nó chạy lại và chặn Tailscale.':'Chuyển không thành công thì netmon tự trả lại như trước.'}
++box('nordvpn','NordVPN',n.connected&&n.killswitch&&!tsUp,n.connected?'<span class="pill ok">Đang kết nối</span>':'<span class="pill na">Đang tắt</span>',`<span>Máy chủ</span><span>${esc(n.connected&&n.where||'—')}</span><span>Kill Switch</span><span>${yn(n.killswitch)}</span><span>Tự động kết nối</span><span>${yn(n.autoconnect)}</span>`)
++box('off','Mạng bình thường',allOff,allOff?'<span class="pill ok">Đang dùng</span>':'<span class="pill na">Không dùng</span>','<span>VPN</span><span>Tắt cả Tailscale và NordVPN</span><span>IP ra Internet</span><span>IP thật</span>','','Tắt VPN, dùng mạng thường');
+$('vpnnote').textContent=!n.connected&&n.killswitch?'Kill Switch đang bật nhưng NordVPN chưa kết nối: máy có thể không ra được Internet.':tsOn&&n.autoconnect?'NordVPN vẫn bật tự động kết nối: khởi động lại máy là nó chạy lại và chặn Tailscale.':allOff?'Đang tắt hết VPN. Netmon không tự bật lại, kể cả khi mở máy lại.':'Chuyển không thành công thì netmon tự trả lại như trước.'}
 function order(){return pending||S.priority}
 function move(i,d){const o=order().slice(),j=i+d;if(j<0||j>=o.length)return;[o[i],o[j]]=[o[j],o[i]];pending=o;render()}
 function makePrimary(k){const o=order().filter(x=>x!==k);o.unshift(k);pending=o;applyPrio()}

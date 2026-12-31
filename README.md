@@ -27,14 +27,15 @@ Sau đó chỉnh sửa `/etc/netmon/config.json` theo môi trường của bạn
 - Chỉ iPhone / USB Wi-Fi được ra mạng. Mất cả hai thì máy mất mạng, INT3 không làm dự phòng.
 - Netmon đặt `connection.autoconnect no` cho profile của card. Trước khi gỡ netmon, bấm nút **INT3** trên web (hoặc `netmon action toggle_host_off`) để trả lại.
 
-## Chuyển Tailscale ↔ NordVPN
+## Chuyển Tailscale / NordVPN / mạng bình thường
 
 Kill Switch của NordVPN chặn gói tin của Tailscale nên mỗi lúc chỉ dùng một bên. Chuyển bằng thẻ VPN trên web hoặc CLI (CLI không hỏi xác nhận):
 
 - `netmon action vpn_tailscale`: tắt tự kết nối, ngắt NordVPN, tắt Kill Switch rồi bật Tailscale. Máy ra Internet bằng IP thật. Nếu Tailscale kẹt ở `NoState` (NordVPN tự kết nối lúc mở máy), dịch vụ `tailscaled` được khởi động lại.
 - `netmon action vpn_nordvpn`: ngắt Tailscale, kết nối NordVPN rồi bật Kill Switch và tự kết nối.
+- `netmon action vpn_off`: tắt cả Tailscale, NordVPN, Kill Switch và tự kết nối NordVPN, dùng mạng bình thường bằng IP thật. Netmon không tự bật lại VPN nào cho đến khi chọn lại, kể cả sau khi khởi động lại máy.
 
-Chuyển không thành công thì netmon cố trả lại trạng thái trước đó. Không có iPhone / USB Wi-Fi thì không chuyển.
+Chuyển không thành công thì netmon cố trả lại trạng thái trước đó. Không có iPhone / USB Wi-Fi thì không chuyển sang Tailscale / NordVPN được, nhưng vẫn tắt được (`vpn_off`).
 
 ## Rule USB Wi-Fi (tùy chọn trong `wifi-usb/`)
 
