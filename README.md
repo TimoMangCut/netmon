@@ -35,7 +35,7 @@ Kill Switch của NordVPN chặn gói tin của Tailscale nên mỗi lúc chỉ 
 - `netmon action vpn_nordvpn`: ngắt Tailscale, kết nối NordVPN rồi bật Kill Switch và tự kết nối.
 - `netmon action vpn_off`: tắt cả Tailscale, NordVPN, Kill Switch và tự kết nối NordVPN, dùng mạng bình thường bằng IP thật. Netmon không tự bật lại VPN nào cho đến khi chọn lại, kể cả sau khi khởi động lại máy.
 
-Chuyển không thành công thì netmon cố trả lại trạng thái trước đó. Không có iPhone / USB Wi-Fi thì không chuyển sang Tailscale / NordVPN được, nhưng vẫn tắt được (`vpn_off`).
+Chuyển không thành công thì netmon cố trả lại trạng thái trước đó. Không có iPhone / USB Wi-Fi thì không chuyển sang Tailscale / NordVPN được, nhưng vẫn tắt được (`vpn_off`). Vừa cắm iPhone / USB Wi-Fi thì netmon chờ mạng lên tối đa 90 giây rồi mới chuyển.
 
 ## Rule USB Wi-Fi (tùy chọn trong `wifi-usb/`)
 

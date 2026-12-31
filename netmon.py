@@ -948,17 +948,50 @@ class Monitor:
               + ("" if ok else f" — lỗi: {out.strip()[-120:] or 'chưa thấy online'}"), "info" if ok else "warn")
         return ok
 
+    def _link_allowed(self):
+        """Co duong duoc phep cho VPN chua (USB Wi-Fi / iPhone, hoac dang cho di qua enp1s0)."""
+        iso = getattr(self, "iso_state", {}) or {}
+        return (not self.cfg.get("isolation", {}).get("enabled") or bool(iso.get("ext_ok"))
+                or bool(self.allow_internal_vpn))
+
+    def _wait_link(self, limit=90):
+        """Vua cam USB Wi-Fi / iPhone thi cho mang len roi moi chuyen VPN. Tra ve "" khi san sang, khong thi ly do.
+        Goi khi CHUA giu vpn_lock: vong kiem tra can khoa do de cap nhat ext_ok."""
+        keys = [k for k in self.cfg.get("isolation", {}).get("external", []) if k in self.cfg["links"]]
+        end, told = time.monotonic() + limit, None
+        while not self._link_allowed():
+            devs = [(self.cfg["links"][k].get("label") or k, d)
+                    for k, d in ((k, find_dev(self.cfg["links"][k]["match"])) for k in keys) if d]
+            if not devs:
+                return "không thấy USB Wi-Fi / iPhone nào đang cắm"
+            up = [(n, d) for n, d in devs if ip4(d)]
+            why = (f"{up[0][0]} đã kết nối nhưng chưa ra được Internet" if up
+                   else f"{' / '.join(n for n, _ in devs)} đang cắm nhưng chưa vào được mạng")
+            left = end - time.monotonic()
+            if left <= 0:
+                return f"{why} (đã chờ {limit} giây)"
+            if why != told:
+                told = why
+                event(f"[VPN] {why} → chờ tối đa {round(left)} giây", "info")
+            # tu ping, co mang moi goi vong kiem tra: goi lien tuc se lam card bi phat oan vi 'mat Internet 3 lan'
+            if any(ping(d, t)[0] for _, d in up for t in self.cfg["targets"][:1]):
+                self.kick.set()
+            time.sleep(2)
+        return ""
+
     def switch_vpn(self, target):
         """target: 'tailscale' | 'nordvpn' | 'off' (tat ca hai). That bai -> tra lai trang thai truoc khi bam."""
+        if target != "off":  # tat VPN thi khong can duong ngoai
+            why = self._wait_link()
+            if why:
+                return False, f"Chưa đổi gì: {why}"
         if not self.vpn_lock.acquire(timeout=90):
             return False, "netmon đang tự ngắt/nối VPN — thử lại sau ít phút"
         self.vpn_switching = True
         try:
-            iso = getattr(self, "iso_state", {}) or {}
-            can_link = (not self.cfg.get("isolation", {}).get("enabled") or bool(iso.get("ext_ok"))
-                        or bool(self.allow_internal_vpn))
-            if not can_link and target != "off":  # tat VPN thi khong can duong ngoai
-                return False, "Chưa đổi gì: không có đường ngoài (USB Wi-Fi / iPhone)"
+            can_link = self._link_allowed()
+            if not can_link and target != "off":
+                return False, "Chưa đổi gì: vừa mất đường ngoài (USB Wi-Fi / iPhone)"
             prev, ts = nord_info(), self._ts_backend_state()
             if not prev["ok"]:
                 return False, "Chưa đổi gì: không đọc được trạng thái NordVPN"
