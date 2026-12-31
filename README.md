@@ -31,7 +31,7 @@ Sau đó chỉnh sửa `/etc/netmon/config.json` theo môi trường của bạn
 
 Kill Switch của NordVPN chặn gói tin của Tailscale nên mỗi lúc chỉ dùng một bên. Chuyển bằng thẻ VPN trên web hoặc CLI (CLI không hỏi xác nhận):
 
-- `netmon action vpn_tailscale`: tắt tự kết nối, ngắt NordVPN, tắt Kill Switch rồi bật Tailscale. Máy ra Internet bằng IP thật.
+- `netmon action vpn_tailscale`: tắt tự kết nối, ngắt NordVPN, tắt Kill Switch rồi bật Tailscale. Máy ra Internet bằng IP thật. Nếu Tailscale kẹt ở `NoState` (NordVPN tự kết nối lúc mở máy), dịch vụ `tailscaled` được khởi động lại.
 - `netmon action vpn_nordvpn`: ngắt Tailscale, kết nối NordVPN rồi bật Kill Switch và tự kết nối.
 
 Chuyển không thành công thì netmon cố trả lại trạng thái trước đó. Không có iPhone / USB Wi-Fi thì không chuyển.

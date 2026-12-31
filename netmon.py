@@ -869,6 +869,21 @@ class Monitor:
         except Exception:
             return False
 
+    def _ts_has_key(self):
+        rc, out = run(["tailscale", "status", "--json"], 5)
+        try:
+            return bool(json.loads(out).get("HaveNodeKey"))
+        except Exception:
+            return False
+
+    def _ts_unstick(self):
+        """NordVPN vua tat ma tailscaled con ket o ket noi cu (NoState) -> khoi dong lai de noi moi ngay."""
+        if self._ts_backend_state() == "NoState":
+            rc, out = run(["systemctl", "restart", "tailscaled"], 30)
+            event("[VPN] Tailscale kẹt từ lúc NordVPN chặn → khởi động lại dịch vụ Tailscale"
+                  + ("" if rc == 0 else f" — lỗi: {out.strip()[-120:]}"), "info" if rc == 0 else "warn")
+        return True
+
     def _ts_link(self, up):
         if not up:
             rc, out = run(["tailscale", "down"], 12)
@@ -897,8 +912,11 @@ class Monitor:
             prev, ts = nord_info(), self._ts_backend_state()
             if not prev["ok"]:
                 return False, "Chưa đổi gì: không đọc được trạng thái NordVPN"
-            if ts not in ("Running", "Starting", "Stopped"):
-                return False, f"Chưa đổi gì: Tailscale chưa sẵn sàng ({ts or 'không chạy'}) — cần đăng nhập trước"
+            # NoState + con khoa = da dang nhap nhung chua ra duoc may chu (thuong do NordVPN tu noi luc mo may) -> van chuyen
+            if ts is None:
+                return False, "Chưa đổi gì: dịch vụ Tailscale không chạy"
+            if ts not in ("Running", "Starting", "Stopped") and not (ts == "NoState" and self._ts_has_key()):
+                return False, f"Chưa đổi gì: Tailscale chưa đăng nhập ({ts}) — cần đăng nhập trước"
             nord_was = prev["connected"] or bool(self.vpn_paused.get("nordvpn"))
             ts_was = ts != "Stopped" or bool(self.vpn_paused.get("tailscale"))
             ok = self._to_tailscale() if target == "tailscale" else self._to_nordvpn()
@@ -923,7 +941,7 @@ class Monitor:
     def _to_tailscale(self):
         # Tat het phia NordVPN truoc: con Kill Switch thi 'tailscale up' chi treo
         return (self._nord_set("autoconnect", False) and self._nord_link(False)
-                and self._nord_set("killswitch", False) and self._ts_link(True))
+                and self._nord_set("killswitch", False) and self._ts_unstick() and self._ts_link(True))
 
     def _to_nordvpn(self):
         # Kill Switch bat SAU khi da ket noi duoc, de loi ket noi khong lam mat mang
